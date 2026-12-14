@@ -350,8 +350,13 @@ export class SriFind {
     return this.bar.hidden === false;
   }
 
-  // Shows the bar, ready to type in, with what was last looked for.
-  show(): void {
+  // Shows the bar, ready to type in, with what was last looked for, or
+  // looking for `words`.
+  show(words?: string): void {
+    if (words !== undefined) {
+      this.input.value = words;
+    }
+
     this.bar.hidden = false;
     this.watcher?.observe(this.scope, {
       childList: true,

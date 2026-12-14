@@ -449,6 +449,15 @@ export function sprintStatus(
 // skipped. A research meeting is censored and its censored version may be
 // saved elsewhere; any other stays private. Which it is, is the person's
 // choice, or failing one the model's proposal, or not known yet.
+// What of a meeting can be saved to a file: a side of its page.
+export const sriMeetingDownloads = [
+  "brief",
+  "notes",
+  "transcript",
+  "transcript-shared",
+] as const;
+export type SriMeetingDownload = (typeof sriMeetingDownloads)[number];
+
 export type SriMeeting = {
   id: string;
   title: string;
@@ -468,7 +477,7 @@ export type SriMeeting = {
 // two, and its points in a few words each. `from` says which point of that
 // part of the notes an item is taken from, counting from 1; 0 if none.
 export const sriBriefSchema = z.object({
-  inShort: z.string().max(400),
+  inShort: z.string().max(800),
   decisions: z.array(z.object({text: z.string(), from: z.number()})).max(40),
   actions: z
     .array(
@@ -534,10 +543,22 @@ export type SriMeetingTranscript = {
   shared: string | null;
 };
 
-// The meetings as the window sees them: those on this computer, whether
+// A meeting that holds every word searched for: the side of its page to
+// open, what to find there, a line of it the words are in ("" when they are
+// only in the title or among who was there), and how often they occur on
+// each side.
+export type SriMeetingHit = {
+  id: string;
+  side: "brief" | "notes" | "transcript";
+  find: string;
+  line: string;
+  counts: {brief: number; notes: number; transcript: number};
+};
+
+// The meetings as they are read on this computer: those kept, whether
 // Google is connected so that new ones arrive, and why the last look for
 // new ones failed if it did; or why they cannot be read at all.
-export type SriMeetings =
+export type SriMeetingsRead =
   | {
       state: "ready";
       connected: boolean;
@@ -545,3 +566,42 @@ export type SriMeetings =
       problem: string;
     }
   | {state: "error"; message: string};
+
+// What meetings need besides a connected Google account, for the steps of
+// setting them up: the file that describes the app to Google (the person's
+// own, or one built into the app), and the Codex command, which writes the
+// notes, installed and signed in.
+export type SriMeetingsSetup = {
+  client: "own" | "built-in" | "missing";
+  codex: "ready" | "missing" | "signed-out";
+};
+
+// The meetings as the window sees them: as read, with how far they are set
+// up.
+export type SriMeetings =
+  | (Extract<SriMeetingsRead, {state: "ready"}> & {setup: SriMeetingsSetup})
+  | Extract<SriMeetingsRead, {state: "error"}>;
+
+// Whether new meetings arrive and are prepared without anything more to do.
+// The client description is needed only to connect: a sign-in keeps its own
+// copy.
+export function meetingsSetUp(
+  connected: boolean,
+  setup: SriMeetingsSetup,
+): boolean {
+  return connected && setup.codex === "ready";
+}
+
+// What the window can ask of the meetings before they are listed: nothing,
+// a look at Google, signing in or out, choosing the file that describes the
+// app to Google, looking for Codex again, or opening Codex's own page.
+export const sriMeetingsSteps = [
+  "list",
+  "check",
+  "connect",
+  "disconnect",
+  "client",
+  "codex",
+  "codex-page",
+] as const;
+export type SriMeetingsStep = (typeof sriMeetingsSteps)[number];

@@ -8,6 +8,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import type {SriBrief} from "../common/sri.ts";
+
 // Something that went wrong, said in words fit to show: never a transcript,
 // a credential or a service's raw reply.
 export class MeetingError extends Error {}
@@ -270,6 +272,137 @@ export function reviewedSummary(summary: string, reviewer: string): string {
       () => `- Status: Approved for SRI by ${reviewer}.`,
     );
   return `${text.trimEnd()}\n\nAI-written summary of a redacted transcript, reviewed by ${reviewer}.\n`;
+}
+
+// Text as it is compared in a search: in lower case, character for
+// character, so that a place in it is the same place in the text.
+export function folded(text: string): string {
+  const lower = text.toLowerCase();
+  return lower.length === text.length
+    ? lower
+    : Array.from(text, (character) => {
+        const one = character.toLowerCase();
+        return one.length === character.length ? one : character;
+      }).join("");
+}
+
+// The words searched for: each once, and at most eight.
+export function searchWords(query: string): string[] {
+  return [
+    ...new Set(
+      folded(query)
+        .split(/\s+/v)
+        .filter((word) => word !== ""),
+    ),
+  ].slice(0, 8);
+}
+
+// How often a word occurs in a text, both folded; at most `most` times.
+export function occurrences(text: string, word: string, most = 999): number {
+  let count = 0;
+  let at = text.indexOf(word);
+  while (at !== -1 && count < most) {
+    count += 1;
+    at = text.indexOf(word, at + word.length);
+  }
+
+  return count;
+}
+
+// The line of a text that the place `at` is in, as plain words: a turn of
+// a transcript with who said it and when, a point of notes without its
+// marks, and a long line cut down to the words around the place.
+export function lineAt(text: string, at: number, length: number): string {
+  const start = text.lastIndexOf("\n", at) + 1;
+  const end = text.indexOf("\n", at);
+  const stop = end === -1 ? text.length : end;
+  const head = turnLine.exec(text.slice(start, stop))?.groups?.head ?? "";
+  const from = Math.max(start + head.length, at - 70);
+  const to = Math.min(stop, at + length + 110);
+  let said = text.slice(from, to);
+  // A word cut in two at either end is left out, if it is a short one.
+  if (from > start + head.length) {
+    const space = said.search(/\s/v);
+    said = `…${space !== -1 && space <= 30 ? said.slice(space + 1) : said}`;
+  }
+
+  if (to < stop) {
+    const space = said.lastIndexOf(" ");
+    said = `${space !== -1 && space >= said.length - 31 ? said.slice(0, space) : said}…`;
+  }
+
+  // A table's row is its cells one after another.
+  return `${head}${said}`
+    .replaceAll("**", "")
+    .replace(/^\s*(?:#{1,6}|[*\->]|\d+\.)\s+/v, "")
+    .replaceAll("|", " · ")
+    .replaceAll(/\s+/gv, " ")
+    .trim()
+    .replace(/^· /v, "")
+    .replace(/ ·$/v, "");
+}
+
+// A brief's words, one point a line, to be searched.
+export function briefText(brief: SriBrief): string {
+  return [
+    brief.inShort,
+    ...brief.decisions.map((one) => one.text),
+    ...brief.actions.map((one) =>
+      [one.owner, one.task, one.due].filter((part) => part !== "").join(" · "),
+    ),
+    ...brief.questions.map((one) => one.text),
+    ...brief.discussion.map((one) =>
+      [one.topic, one.gist].filter((part) => part !== "").join(": "),
+    ),
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
+}
+
+// A meeting's brief as a Markdown document of its own.
+export function briefMarkdown(
+  meeting: {title: string; start: string},
+  brief: SriBrief,
+): string {
+  const cell = (words: string): string => words.replaceAll("|", String.raw`\|`);
+  const part = (title: string, body: string[]): string[] =>
+    body.length === 0 ? [] : [`## ${title}`, "", ...body, ""];
+  const day = meeting.start.slice(0, 10);
+  return `${[
+    `# ${meeting.title}: brief`,
+    "",
+    ...(day === "" ? [] : [`- Date: ${day}`, ""]),
+    ...(brief.inShort === "" ? [] : [brief.inShort, ""]),
+    ...part(
+      "Decisions",
+      brief.decisions.map((one, index) => `${index + 1}. ${one.text}`),
+    ),
+    ...part(
+      "Action items",
+      brief.actions.length === 0
+        ? []
+        : [
+            "| Owner | Task | Due date |",
+            "| --- | --- | --- |",
+            ...brief.actions.map(
+              (one) =>
+                `| ${cell(one.owner)} | ${cell(one.task)} | ${cell(one.due)} |`,
+            ),
+          ],
+    ),
+    ...part(
+      "Open questions",
+      brief.questions.map((one, index) => `${index + 1}. ${one.text}`),
+    ),
+    ...part(
+      "Discussion",
+      brief.discussion.map((one) =>
+        one.topic === "" ? `- ${one.gist}` : `- **${one.topic}**: ${one.gist}`,
+      ),
+    ),
+  ]
+    .join("\n")
+    .trimEnd()}\n`;
 }
 
 // The text that may leave this computer: the reviewed summary, then the

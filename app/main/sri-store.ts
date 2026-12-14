@@ -8,12 +8,10 @@ import {
   type SriAction,
   type SriLibrary,
   type SriPaper,
-  addDays,
   emptyLibrary,
   sriActionSchema,
   sriLibrarySchema,
   sriViewable,
-  toDay,
 } from "../common/sri.ts";
 
 import {sampleRound, sriSamples} from "./sri-samples.ts";
@@ -118,31 +116,14 @@ export class SriStore {
       : emptyLibrary();
   }
 
-  // A library that never had a schedule gets a sample sprint and a sample
-  // event, dated from today, so the status bar has something to count down
-  // to. They can be changed or removed, and then stay as they are left. The
-  // one event that older libraries kept in the schedule becomes an event.
-  seedSchedule(today = new Date()): SriLibrary {
+  // A library that never had a schedule gets an empty one: no sprint and no
+  // event is made up, since the bar would count down to it as if it were
+  // real. The one event that older libraries kept in the schedule becomes
+  // an event.
+  seedSchedule(): SriLibrary {
     const library = this.read();
     if (library.schedule === null) {
-      library.schedule = {
-        event: null,
-        sprint: {
-          label: "the sprint",
-          start: toDay(addDays(today, -5)),
-          end: toDay(addDays(today, 23)),
-        },
-        dismissed: false,
-      };
-      library.events.push({
-        id: crypto.randomUUID(),
-        label: "Group retreat",
-        date: toDay(addDays(today, 10)),
-        end: toDay(addDays(today, 12)),
-        place: "",
-        detail: "",
-        dismissed: false,
-      });
+      library.schedule = {event: null, sprint: null, dismissed: false};
       return this.write(library);
     }
 

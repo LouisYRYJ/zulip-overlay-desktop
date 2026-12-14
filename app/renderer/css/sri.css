@@ -569,6 +569,30 @@ body {
   gap: 8px;
 }
 
+/* The meetings' search, beside which meetings are listed. */
+.sri-meeting-search {
+  width: 220px;
+}
+
+/* A meeting found: the line its words are in, under its name. */
+.sri-hit {
+  overflow: hidden;
+  color: var(--sri-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sri-hit-mark {
+  border-radius: 2px;
+  background-color: hsl(50deg 100% 74%);
+  color: hsl(210deg 15% 12%);
+}
+
+.sri-hits-count {
+  margin-bottom: 4px;
+}
+
 .sri-title {
   font-size: 20px;
   font-weight: 650;
@@ -2202,6 +2226,82 @@ body {
 
 /* ------------------------------------------------------------ meetings */
 
+/* Setting meetings up: numbered steps, each marked once it is done. */
+.sri-setup-lede {
+  max-width: 70ch;
+  margin-top: 10px;
+  color: var(--sri-muted);
+}
+
+.sri-setup-steps {
+  margin: 12px 0 4px;
+  padding: 0;
+  list-style: none;
+  counter-reset: sri-step;
+}
+
+.sri-setup-step {
+  display: flex;
+  gap: 12px;
+  padding-block: 12px;
+  border-bottom: 1px solid var(--sri-line);
+  counter-increment: sri-step;
+}
+
+.sri-setup-mark {
+  display: grid;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--sri-line-strong);
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: 650;
+  place-items: center;
+}
+
+.sri-setup-step[data-done="false"] .sri-setup-mark::before {
+  content: counter(sri-step);
+}
+
+.sri-setup-step[data-done="true"] .sri-setup-mark {
+  border-color: var(--sri-solved);
+  color: var(--sri-solved);
+}
+
+.sri-setup-title {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 22px;
+}
+
+.sri-setup-done {
+  color: var(--sri-muted);
+  font-weight: 400;
+}
+
+.sri-setup-what {
+  max-width: 70ch;
+  margin-top: 2px;
+}
+
+.sri-setup-what code {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background-color: var(--sri-hover);
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  user-select: all;
+}
+
+.sri-setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+
 /* Research or private, beside a meeting's name. */
 .sri-meeting-kind {
   padding: 0 8px;
@@ -2587,7 +2687,7 @@ summary.sri-brief-heading:hover {
 .sri-brief-terse
   .sri-brief-point:not(:focus-within, .sri-brief-fresh):has(
     > .sri-brief-what:empty
-  ) {
+  ):not(:has(> .sri-brief-topic:not(:empty))) {
   display: none;
 }
 
@@ -2611,8 +2711,11 @@ summary.sri-brief-heading:hover {
   opacity: 0.6;
 }
 
-/* The mark at the end of a point that shows the point of the notes. */
-.sri-brief-more {
+/* The marks at the end of a point: one shows the point of the notes it
+   was taken from, the other takes the point away. They show while the
+   point is pointed at; the second also while it is typed into. */
+.sri-brief-more,
+.sri-brief-drop {
   flex: none;
   padding: 0 4px;
   border: 0;
@@ -2622,17 +2725,65 @@ summary.sri-brief-heading:hover {
   opacity: 0;
 }
 
-.sri-brief-more:hover {
+.sri-brief-drop {
+  margin-left: -8px;
+}
+
+.sri-brief-more:hover,
+.sri-brief-drop:hover {
   color: var(--sri-text);
 }
 
 .sri-brief-more:focus-visible,
+.sri-brief-drop:focus-visible,
 .sri-open > .sri-brief-more {
   opacity: 1;
 }
 
-.sri-brief-point:hover > .sri-brief-more {
+.sri-brief-point:hover > .sri-brief-more,
+.sri-brief-point:hover > .sri-brief-drop,
+.sri-brief-point:focus-within > .sri-brief-drop {
   opacity: 1;
+}
+
+/* Points are added by the word at the end of a part's heading. A part
+   without points is not shown: it is named under the brief, where a click
+   starts its first point. */
+.sri-brief-terse .sri-brief-heading {
+  display: flex;
+  align-items: baseline;
+}
+
+.sri-brief-add {
+  margin-left: auto;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--sri-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.sri-brief-add:hover {
+  color: var(--sri-text);
+  text-decoration: underline;
+}
+
+.sri-brief-part.sri-brief-none {
+  display: none;
+}
+
+.sri-brief-adds {
+  display: flex;
+  gap: 12px;
+  margin: 0;
+  padding: 0 6px;
+  color: var(--sri-muted);
+  font-size: 12px;
+}
+
+.sri-brief-adds > .sri-brief-add {
+  margin-left: 0;
 }
 
 .sri-brief-note {
@@ -2708,6 +2859,16 @@ summary.sri-brief-heading:hover {
   font-size: 12px;
   white-space: nowrap;
   user-select: none;
+}
+
+/* At the right end of the meeting's strip, as Shorten was alone. */
+.sri-notes-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  align-items: baseline;
+  justify-content: flex-end;
+  margin-left: auto;
 }
 
 .sri-transcript-tools {

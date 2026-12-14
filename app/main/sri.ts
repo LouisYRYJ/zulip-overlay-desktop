@@ -8,16 +8,25 @@ import {
   session,
   webContents,
 } from "electron/main";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import process from "node:process";
 
 import {z} from "zod";
 
 import {isOverlayUrl} from "../common/overlay-config.ts";
-import {sriBriefSchema, sriQuestionDraftSchema} from "../common/sri.ts";
+import {
+  type SriMeetingsSetup,
+  meetingsSetUp,
+  sriBriefSchema,
+  sriMeetingDownloads,
+  sriMeetingsSteps,
+  sriQuestionDraftSchema,
+} from "../common/sri.ts";
 
-import {Google} from "./sri-meetings-google.ts";
-import {codexModel, stopModels} from "./sri-meetings-prepare.ts";
+import {Google, googleEndpoints} from "./sri-meetings-google.ts";
+import {codexModel, codexStatus, stopModels} from "./sri-meetings-prepare.ts";
 import {Meetings} from "./sri-meetings.ts";
 import {SriStore, sriExtensions} from "./sri-store.ts";
 import {ipcMain, send} from "./typed-ipc-main.ts";
@@ -185,10 +194,29 @@ export function registerSri(window: BrowserWindow): void {
   // to that model and, once the person has approved a version and asks,
   // that version to their own Drive.
   const home = os.homedir();
+  // A release can be built with the description of Iliad's Google client
+  // among its resources (see "Setting up meetings" in development.md); a
+  // person's own description comes first.
+  const google = new Google(
+    home,
+    googleEndpoints,
+    path.join(process.resourcesPath, "google-client.json"),
+  );
+  // Whether Codex is ready is asked of Codex itself, which takes a moment.
+  // Once it is ready, that is remembered until the person asks again.
+  let codex: SriMeetingsSetup["codex"] | undefined;
+  const setup = async (again = false): Promise<SriMeetingsSetup> => {
+    if (again || codex !== "ready") {
+      codex = await codexStatus({home});
+    }
+
+    return {client: google.client(), codex};
+  };
+
   const meetings = new Meetings({
     home,
     settingsFile: path.join(app.getPath("userData"), "sri", "meetings.json"),
-    google: new Google(home),
+    google,
     model: codexModel({
       home,
       work: path.join(home, ".local", "share", "sri", "meetings", ".model"),
@@ -239,11 +267,30 @@ export function registerSri(window: BrowserWindow): void {
 
   ipcMain.handle("sri-meetings-open", async (event, first_) => {
     authorize(event);
+    const step = z.enum(sriMeetingsSteps).parse(first_);
     let problem = "";
     try {
-      switch (
-        z.enum(["list", "check", "connect", "disconnect"]).parse(first_)
-      ) {
+      switch (step) {
+        case "client": {
+          const chosen = await dialog.showOpenDialog(window, {
+            title: "Choose the Google client description",
+            properties: ["openFile"],
+            filters: [
+              {name: "Google client description", extensions: ["json"]},
+            ],
+          });
+          if (!chosen.canceled && chosen.filePaths[0] !== undefined) {
+            google.useClient(chosen.filePaths[0]);
+          }
+
+          break;
+        }
+
+        case "codex-page": {
+          await shell.openExternal("https://github.com/openai/codex");
+          break;
+        }
+
         case "check": {
           await meetings.check();
           break;
@@ -260,6 +307,7 @@ export function registerSri(window: BrowserWindow): void {
           break;
         }
 
+        case "codex":
         case "list": {
           break;
         }
@@ -269,13 +317,19 @@ export function registerSri(window: BrowserWindow): void {
     }
 
     const opened = meetings.open();
-    return problem !== "" && opened.state === "ready"
-      ? {...opened, problem}
-      : opened;
+    if (opened.state !== "ready") {
+      return opened;
+    }
+
+    const ready = {...opened, setup: await setup(step === "codex")};
+    return problem === "" ? ready : {...ready, problem};
   });
-  ipcMain.handle("sri-meetings-waiting", (event) => {
+  ipcMain.handle("sri-meetings-waiting", async (event) => {
     authorize(event);
-    return meetings.waiting() ?? null;
+    return {
+      count: meetings.waiting() ?? null,
+      ready: meetingsSetUp(google.connected(), await setup()),
+    };
   });
   const meetingId = z.string().min(1).max(400);
   const digest = z.string().max(200);
@@ -295,6 +349,10 @@ export function registerSri(window: BrowserWindow): void {
     authorize(event);
     return meetings.transcript(meetingId.parse(id));
   });
+  ipcMain.handle("sri-meeting-search", (event, query) => {
+    authorize(event);
+    return meetings.search(z.string().max(500).parse(query));
+  });
   ipcMain.handle("sri-meeting-save", async (event, id, version, summary) => {
     authorize(event);
     return meetings.saveNotes(
@@ -308,6 +366,41 @@ export function registerSri(window: BrowserWindow): void {
     return z.boolean().parse(back)
       ? meetings.longer(meetingId.parse(id), digest.parse(version))
       : meetings.shorten(meetingId.parse(id), digest.parse(version));
+  });
+  ipcMain.handle("sri-meeting-rewrite", async (event, id, version) => {
+    authorize(event);
+    return meetings.rewrite(meetingId.parse(id), digest.parse(version));
+  });
+  ipcMain.handle("sri-meeting-download", async (event, id, which) => {
+    authorize(event);
+    const meeting = meetingId.parse(id);
+    const what = z.enum(sriMeetingDownloads).parse(which);
+    const text = meetings.download(meeting, what);
+    const entry = meetings.list().find((one) => one.id === meeting);
+    // A name the file system takes: none of the characters it forbids.
+    const named = `${entry?.start.slice(0, 10) ?? ""} ${entry?.title ?? ""}`
+      .replaceAll(/[\p{Control}"*\/:<>?\\\|]/gv, " ")
+      .replaceAll(/\s+/gv, " ")
+      .trim()
+      .slice(0, 100);
+    const name = named === "" ? "Meeting" : named;
+    const result = await dialog.showSaveDialog(window, {
+      title: `Save the ${what === "transcript-shared" ? "transcript" : what}`,
+      defaultPath: path.join(
+        app.getPath("downloads"),
+        `${name} ${what === "transcript-shared" ? "transcript as shared" : what}.md`,
+      ),
+      filters: [
+        {name: "Markdown", extensions: ["md"]},
+        {name: "Text", extensions: ["txt"]},
+      ],
+    });
+    if (result.canceled || result.filePath === "") {
+      return null;
+    }
+
+    fs.writeFileSync(result.filePath, text, {mode: 0o600});
+    return result.filePath;
   });
   ipcMain.handle("sri-meeting-research", async (event, id, research) => {
     authorize(event);

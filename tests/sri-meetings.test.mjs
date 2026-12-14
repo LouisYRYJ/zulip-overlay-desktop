@@ -11,12 +11,18 @@ import path from "node:path";
 import process from "node:process";
 import test from "node:test";
 
-import {Google} from "../app/main/sri-meetings-google.ts";
-import {codexModel} from "../app/main/sri-meetings-prepare.ts";
+import {Google, googleEndpoints} from "../app/main/sri-meetings-google.ts";
+import {
+  codexModel,
+  codexStatus,
+  privateNotes,
+} from "../app/main/sri-meetings-prepare.ts";
 import {
   MeetingError,
+  briefMarkdown,
   chunks,
   cleanTitle,
+  lineAt,
   redact,
   renderTranscript,
   reviewedSummary,
@@ -386,6 +392,53 @@ test("a transcript is written turn by turn and censored word for word", (t) => {
 
 // ----------------------------------------------------------------- Google
 
+test("a client description built into the app is used when the person has none", async (t) => {
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "sri-built-in-"));
+  t.after(() => {
+    fs.rmSync(elsewhere, {recursive: true, force: true});
+  });
+  const builtIn = path.join(elsewhere, "google-client.json");
+  const someone = new Google(elsewhere, googleEndpoints, builtIn);
+  t.assert.strictEqual(someone.client(), "missing");
+  fs.writeFileSync(
+    builtIn,
+    JSON.stringify({installed: {client_id: "built", client_secret: "in"}}),
+  );
+  t.assert.strictEqual(someone.client(), "built-in");
+  // Signing in then asks Google with the built-in client.
+  let consent;
+  await t.assert.rejects(
+    someone.connect((address) => {
+      consent = new URL(address);
+      throw new Error("not signing in here");
+    }),
+    /not signing in here/v,
+  );
+  t.assert.strictEqual(consent.searchParams.get("client_id"), "built");
+});
+
+test("a line found by a search is shown as plain words around the place", (t) => {
+  // A long turn: who said it and when, and the words around the place.
+  const turn = `**Ada** [0:01:02]: ${"word ".repeat(30)}the sweep ${"more ".repeat(40)}end`;
+  const line = lineAt(turn, turn.indexOf("sweep"), 5);
+  t.assert.match(
+    line,
+    /^Ada \[0:01:02\]: …(?:word )+the sweep (?:more )*more…$/v,
+  );
+  t.assert.ok(line.length < 220);
+  // A point of notes without its marks; a table's row as its cells.
+  const notes = "# Notes\n\n- **Rerun** the sweep.\n";
+  t.assert.strictEqual(
+    lineAt(notes, notes.indexOf("sweep"), 5),
+    "Rerun the sweep.",
+  );
+  const table = "| Ada | Rerun the sweep | Monday |";
+  t.assert.strictEqual(
+    lineAt(table, table.indexOf("sweep"), 5),
+    "Ada · Rerun the sweep · Monday",
+  );
+});
+
 test("the sign-in is renewed, and Google's refusals repeat nothing", async (t) => {
   t.assert.strictEqual(google.connected(), false);
   await t.assert.rejects(google.account(), /Not connected to Google/v);
@@ -429,15 +482,38 @@ test("the sign-in is renewed, and Google's refusals repeat nothing", async (t) =
 test("signing in opens Google's page and keeps the result here", async (t) => {
   fs.rmSync(tokenFile);
   // Without the description of the Google client there is nothing to open.
+  t.assert.strictEqual(google.client(), "missing");
   await t.assert.rejects(
     google.connect(() => {
       throw new Error("nothing should be opened");
     }),
     /needs the Google client description/v,
   );
+  // A file that describes no desktop client is not kept.
+  const chosen = path.join(home, "chosen-client.json");
   fs.writeFileSync(
-    path.join(home, ".config", "sri", "google-client.json"),
+    chosen,
+    JSON.stringify({web: {client_id: "client", client_secret: "secret"}}),
+  );
+  t.assert.throws(() => {
+    google.useClient(chosen);
+  }, /not a Google client description for a desktop app/v);
+  t.assert.throws(() => {
+    google.useClient(path.join(home, "no-such-file.json"));
+  }, /could not be read/v);
+  t.assert.strictEqual(google.client(), "missing");
+  // One that does is kept as the person's own, readable by them only.
+  fs.writeFileSync(
+    chosen,
     JSON.stringify({installed: {client_id: "client", client_secret: "secret"}}),
+  );
+  google.useClient(chosen);
+  const own = path.join(home, ".config", "sri", "google-client.json");
+  t.assert.strictEqual(google.client(), "own");
+  t.assert.strictEqual(access(own), 0o600);
+  t.assert.strictEqual(
+    JSON.parse(fs.readFileSync(own, "utf8")).installed.client_id,
+    "client",
   );
   const account = await google.connect(async (address) => {
     const consent = new URL(address);
@@ -845,7 +921,7 @@ test("notes are shortened by the model from the notes alone, and can be put back
   );
   await t.assert.rejects(
     meetings.longer(features, back.digest),
-    /No longer notes are kept/v,
+    /No earlier notes are kept/v,
   );
   // The later tests go on from the notes they expect.
   const again = await meetings.saveNotes(
@@ -854,6 +930,102 @@ test("notes are shortened by the model from the notes alone, and can be put back
     original.summary,
   );
   t.assert.strictEqual(again.digest, original.digest);
+});
+
+test("notes are written again from the transcript as censored, and can be put back", async (t) => {
+  const original = meetings.notes(features);
+  // Before a brief is written, there is none to save.
+  t.assert.throws(() => meetings.download(features, "brief"), /no brief yet/v);
+  asked.length = 0;
+  answers = {
+    summary: {
+      summary_markdown:
+        "# A title of the model's own\n\n## In short\n\nThe second feature held on three seeds, so the sweep is rerun.\n\n## Discussion\n\n- **Plateaus** Ada showed them on each seed.",
+    },
+  };
+  const again = await meetings.rewrite(features, original.digest);
+  // The model was given the transcript as it is shared: censored.
+  t.assert.deepStrictEqual(kinds(), ["summary"]);
+  t.assert.strictEqual(asked[0][1], meetings.transcript(features).shared);
+  t.assert.notStrictEqual(asked[0][1], file(features, "transcript.md"));
+  // What stands above the parts, and the line that says who wrote the
+  // notes, are as they were; the parts are the model's.
+  const head = original.summary.slice(0, original.summary.indexOf("\n## ") + 1);
+  t.assert.ok(again.summary.startsWith(head));
+  t.assert.match(again.summary, /## In short\n\nThe second feature held/v);
+  t.assert.doesNotMatch(again.summary, /A title of the model's own/v);
+  t.assert.match(again.summary, /\nAI-written draft[^\n]*\n$/v);
+  t.assert.strictEqual(again.longer, true);
+  t.assert.strictEqual(file(features, "summary.longer.md"), original.summary);
+
+  // Notes without parts change nothing.
+  answers = {summary: {summary_markdown: "Only a sentence, no parts."}};
+  await t.assert.rejects(
+    meetings.rewrite(features, again.digest),
+    /had no parts, so these were kept/v,
+  );
+  // Nor do notes written while the notes were changed by hand.
+  answers = {
+    async summary() {
+      await meetings.saveNotes(
+        features,
+        again.digest,
+        `${again.summary}\nTyped meanwhile.`,
+      );
+      return {summary_markdown: "## In short\n\nToo late."};
+    },
+  };
+  await t.assert.rejects(
+    meetings.rewrite(features, again.digest),
+    /This version changed/v,
+  );
+  t.assert.match(meetings.notes(features).summary, /Typed meanwhile\.\n$/v);
+
+  // The notes from before the model first wrote them again are put back.
+  const back = await meetings.longer(features, meetings.notes(features).digest);
+  t.assert.strictEqual(back.digest, original.digest);
+  t.assert.strictEqual(back.longer, false);
+});
+
+test("a long meeting is written part by part, and the parts put together", async (t) => {
+  const turn = (index) =>
+    `**${index % 2 === 0 ? "Ada" : "Noor"}** (00:${String(index % 60).padStart(2, "0")}): ${"We went through the sweep once more. ".repeat(6)}\n`;
+  const long = Array.from({length: 520}, (_, index) => turn(index)).join("");
+  t.assert.ok(long.length > 90_000);
+  asked.length = 0;
+  answers = {
+    notes: (part) => ({
+      summary_markdown: `## Discussion\n\n- **A part** of ${part.length} characters.`,
+    }),
+    merge: {
+      summary_markdown:
+        "# Long call\n\n## In short\n\nAll of it, put together.",
+    },
+  };
+  const notes = await privateNotes(long, model);
+  const parts = chunks(long).length;
+  t.assert.ok(parts > 1);
+  t.assert.deepStrictEqual(kinds(), [
+    ...Array.from({length: parts}, () => "notes"),
+    "merge",
+  ]);
+  // Every part's notes are given to be put together, in order, numbered.
+  const given = asked.at(-1)[1];
+  const at = Array.from({length: parts}, (_, index) =>
+    given.indexOf(`# Part ${index + 1} of ${parts}\n\n## Discussion`),
+  );
+  t.assert.ok(at.every((place) => place >= 0));
+  t.assert.deepStrictEqual(
+    at.toSorted((one, other) => one - other),
+    at,
+  );
+  t.assert.ok(
+    given.indexOf("# Part 1 of") < given.indexOf(`# Part ${parts} of`),
+  );
+  t.assert.strictEqual(
+    notes,
+    "# Long call\n\n## In short\n\nAll of it, put together.\n\nAI-written notes from the whole transcript, for your own use.\n",
+  );
 });
 
 test("notes are written in brief by the model, from the notes alone, in the background", async (t) => {
@@ -872,7 +1044,7 @@ test("notes are written in brief by the model, from the notes alone, in the back
     open_questions: [],
     discussion: [
       {topic: "Second feature", gist: "seen on three seeds", from: 2},
-      {topic: "", gist: "nothing", from: 0},
+      {topic: "", gist: "", from: 0},
     ],
   };
   asked.length = 0;
@@ -919,10 +1091,100 @@ test("notes are written in brief by the model, from the notes alone, in the back
   );
   t.assert.ok(changed.includes(true));
   const kept = JSON.parse(file(features, "brief.json"));
-  t.assert.deepStrictEqual([kept.summary_sha256.length, kept.way], [64, 2]);
+  t.assert.deepStrictEqual([kept.summary_sha256.length, kept.way], [64, 3]);
   // The notes are as they were: a brief is no edit, and no new version.
   t.assert.strictEqual(now.digest, notes.digest);
   t.assert.strictEqual(now.summary, notes.summary);
+  // Each side of the page can be saved to a file as it stands; the brief
+  // as a document of its own.
+  const meeting = briefing.list().find((one) => one.id === features);
+  t.assert.strictEqual(
+    briefing.download(features, "brief"),
+    [
+      `# ${meeting.title}: brief`,
+      "",
+      `- Date: ${meeting.start.slice(0, 10)}`,
+      "",
+      "The sweep is rerun.",
+      "",
+      "## Decisions",
+      "",
+      "1. Rerun the sweep",
+      "",
+      "## Action items",
+      "",
+      "| Owner | Task | Due date |",
+      "| --- | --- | --- |",
+      "| Ada | Rerun sweep | Monday |",
+      "",
+      "## Discussion",
+      "",
+      "- **Second feature**: seen on three seeds",
+      "",
+    ].join("\n"),
+  );
+  t.assert.strictEqual(
+    briefing.download(features, "notes"),
+    `${notes.summary.trimEnd()}\n`,
+  );
+  t.assert.strictEqual(
+    briefing.download(features, "transcript"),
+    `${file(features, "transcript.md").trimEnd()}\n`,
+  );
+  t.assert.strictEqual(
+    briefing.download(features, "transcript-shared"),
+    `${briefing.transcript(features).shared.trimEnd()}\n`,
+  );
+  // A cell of the table is kept whole; a point without a topic is its gist.
+  t.assert.strictEqual(
+    briefMarkdown(
+      {title: "Call", start: ""},
+      {
+        inShort: "",
+        decisions: [],
+        actions: [{owner: "Ada|Noor", task: "Plot", due: "", from: 0}],
+        questions: [],
+        discussion: [{topic: "", gist: "Left open.", from: 0}],
+      },
+    ),
+    "# Call: brief\n\n## Action items\n\n| Owner | Task | Due date |\n| --- | --- | --- |\n| Ada\\|Noor | Plot |  |\n\n## Discussion\n\n- Left open.\n",
+  );
+  // The meetings are searched for words, whatever their case: in the
+  // brief, the notes and the transcript as said. One found opens on the
+  // notes before the transcript before the brief.
+  const found = (query) =>
+    briefing.search(query).find((hit) => hit.id === features);
+  const sweep = found("SWEEP");
+  t.assert.deepStrictEqual(
+    [sweep.side, sweep.find, sweep.counts.brief, sweep.counts.transcript],
+    ["notes", "sweep", 3, 1],
+  );
+  t.assert.ok(sweep.counts.notes > 0);
+  t.assert.match(sweep.line, /sweep/iv);
+  // Words said but censored are found in the transcript as said, on the
+  // turn they were said in.
+  const salary = found("salary");
+  t.assert.deepStrictEqual(
+    [salary.side, salary.find, salary.counts],
+    ["transcript", "salary", {brief: 0, notes: 0, transcript: 1}],
+  );
+  t.assert.match(
+    salary.line,
+    /^[^\[]+ \[[0-9:]+\]: My salary question can wait\.$/v,
+  );
+  const seeds = found("seeds");
+  t.assert.deepStrictEqual(
+    [seeds.side, seeds.line],
+    ["brief", "Second feature: seen on three seeds"],
+  );
+  // Every word must be in the meeting, though not together; it opens
+  // where one of them is.
+  t.assert.deepStrictEqual(
+    [found("seeds  salary")?.side, found("seeds salary")?.find],
+    ["transcript", "salary"],
+  );
+  t.assert.strictEqual(found("seeds nowhere-said"), undefined);
+  t.assert.deepStrictEqual(briefing.search("  "), []);
   // With a brief of these notes nothing more is asked of the model.
   asked.length = 0;
   await briefing.prepareWaiting();
@@ -934,7 +1196,7 @@ test("notes are written in brief by the model, from the notes alone, in the back
   // anew, which is done by itself.
   fs.writeFileSync(
     path.join(folderOf(features), "brief.json"),
-    JSON.stringify({...kept, way: 1}),
+    JSON.stringify({...kept, way: 2}),
   );
   t.assert.deepStrictEqual(
     [briefing.notes(features).brief, briefing.notes(features).briefing],
@@ -942,7 +1204,7 @@ test("notes are written in brief by the model, from the notes alone, in the back
   );
   await briefing.prepareWaiting();
   t.assert.ok(kinds().includes("brief"));
-  t.assert.strictEqual(JSON.parse(file(features, "brief.json")).way, 2);
+  t.assert.strictEqual(JSON.parse(file(features, "brief.json")).way, 3);
   t.assert.strictEqual(briefing.notes(features).briefing, false);
   asked.length = 0;
 
@@ -1676,6 +1938,55 @@ test("the model is Codex with every tool off, given the transcript on standard i
     /cannot read for certain/v,
   );
   t.assert.strictEqual(fs.existsSync(path.join(home, "codex-input")), false);
+});
+
+test("Codex is looked for where its installers put it, and asked whether it is signed in", async (t) => {
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "sri-codex-"));
+  t.after(() => {
+    fs.rmSync(elsewhere, {recursive: true, force: true});
+  });
+  // Only the folders of this test are looked in, never the real PATH.
+  const searched = "/usr/bin:/bin";
+  t.assert.strictEqual(
+    await codexStatus({home: elsewhere, searched}),
+    "missing",
+  );
+  // Installed with npm under nvm: found there, and run with that Node's
+  // folder first on the PATH.
+  const bin = path.join(
+    elsewhere,
+    ".nvm",
+    "versions",
+    "node",
+    "v24.1.0",
+    "bin",
+  );
+  fs.mkdirSync(bin, {recursive: true});
+  const codex = path.join(bin, "codex");
+  fs.writeFileSync(
+    codex,
+    [
+      "#!/bin/sh",
+      String.raw`printf '%s\n' "$*" > "${elsewhere}/asked"`,
+      `printf '%s' "$PATH" > "${elsewhere}/path"`,
+      `[ -f "${elsewhere}/signed-in" ]`,
+      "",
+    ].join("\n"),
+    {mode: 0o755},
+  );
+  t.assert.strictEqual(
+    await codexStatus({home: elsewhere, searched}),
+    "signed-out",
+  );
+  t.assert.strictEqual(
+    fs.readFileSync(path.join(elsewhere, "asked"), "utf8"),
+    "login status\n",
+  );
+  t.assert.ok(
+    fs.readFileSync(path.join(elsewhere, "path"), "utf8").startsWith(`${bin}:`),
+  );
+  fs.writeFileSync(path.join(elsewhere, "signed-in"), "");
+  t.assert.strictEqual(await codexStatus({home: elsewhere, searched}), "ready");
 });
 
 test("disconnecting takes the sign-in back and leaves the meetings", async (t) => {

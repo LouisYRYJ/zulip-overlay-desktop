@@ -30,7 +30,8 @@ export type ModelKind =
   | "summary"
   | "notes"
   | "shorten"
-  | "brief";
+  | "brief"
+  | "merge";
 
 // Asks the model for one kind of proposal about a text; gives its answer as
 // it came, to be checked by whoever asked.
@@ -38,10 +39,12 @@ export type Model = (kind: ModelKind, text: string) => Promise<unknown>;
 
 const modelName = "gpt-6-astra";
 const reasoningEffort = "high";
-// Writing notes again in fewer words takes less thought than reading a
-// transcript for what must not be shared.
+// Writing notes again in fewer words, or putting the notes of a long
+// meeting's parts together, takes less thought than reading a transcript
+// for what must not be shared.
 const efforts: Partial<Record<ModelKind, string>> = {
   shorten: "medium",
+  merge: "medium",
   brief: "low",
 };
 const categories = [
@@ -125,6 +128,7 @@ const schemas: Record<ModelKind, unknown> = {
   summary: summarySchema,
   notes: summarySchema,
   shorten: summarySchema,
+  merge: summarySchema,
   brief: briefSchema,
   research: {
     type: "object",
@@ -153,11 +157,27 @@ words restate the sensitive point; the application copies that whole source line
 be empty for remove-turn. Never guess a line number or edit the source text.
 Return flags:[] if there is nothing to flag. Do not invent or paraphrase a quote.
 `;
-// The parts of a meeting's notes, and how long they may be. Notes are read
-// at a glance or not at all: the gist comes first, in a few sentences, and
-// what follows is kept to what someone needs in order to act or remember.
-const shape = `Use these second-level
-headings, in this order: In short, Decisions, Action items, Open questions, Discussion. Under In short
+// The parts of a meeting's notes. The notes are the record of the meeting,
+// for someone who was there; the brief is what is read at a glance. So the
+// notes are as long as the meeting calls for, in plain sentences, and a
+// two-hour meeting has many more points than a short one.
+const parts = `Use these second-level
+headings, in this order: In short, Decisions, Action items, Open questions, Discussion. `;
+const shape = `${parts}Write for a
+colleague who was in the meeting and wants to remember it later: plain, complete sentences that read
+naturally, with the context needed to follow them, such as why something was decided or what a question
+hinges on. Do not write in fragments or shorthand. Under In short write one paragraph of three to five
+sentences that says what the meeting was about and what came of it. Action items are a table of owner,
+task and due date; leave the due date empty when none was stated. Decisions and Open questions are lists with one point for
+every decision made and every question left open, each in one or two sentences. Discussion is a list
+with one point for each topic that took real time, in the order it came up: begin each with two to
+five words in bold that name the topic, then two to four sentences on what was said about it, by whom
+where that matters, and where it was left. The number of points follows the meeting: a long meeting has
+many more than a short one, and a short one is not padded. Leave out small talk and what was said
+twice. Under Discussion give only what the parts before it do not already say.
+`;
+// Notes shortened on request: what is read in a minute.
+const shortShape = `${parts}Under In short
 write two or three sentences, 60 words at most, that say what the meeting was about and what came of
 it. Action items are a table of owner, task and due date, the date only if stated. Decisions and Open
 questions are lists of at most five points, each one plain sentence of at most 20 words. Discussion is
@@ -170,34 +190,43 @@ const prompts: Record<ModelKind, string> = {
   flags_repair: `${flagsPrompt}
 Repair the rejected flags using the supplied numbered source lines. Return the same number of flags, correcting their line references, exact quotations, categories or actions. Do not discard a flagged issue to avoid validation.
 `,
-  summary: `${basePrompt}Write a short Markdown draft from this PROVISIONALLY REDACTED text
+  summary: `${basePrompt}Write a Markdown draft from this PROVISIONALLY REDACTED text
 only. Preserve the title, date and participants if supplied. ${shape}Report only explicit facts, preserve
 uncertain attributions, and never reconstruct removed information. Say none stated when appropriate.
 Do not label anything as reviewed. The application adds an Awaiting review label.
 `,
-  notes: `${basePrompt}Write short Markdown notes from this transcript, for the private use of the
+  notes: `${basePrompt}Write Markdown notes from this transcript, for the private use of the
 person who was in the meeting. Preserve the title, date and participants if supplied. ${shape}Report
 only explicit facts and preserve uncertain attributions. Say none stated when appropriate.
 Do not label anything as reviewed.
 `,
   shorten: `${basePrompt}These are the notes of a meeting. Write them again so that they can be read
 in a minute. Use only what these notes say: add nothing, and write every name, number and date that you
-keep exactly as it is written here. ${shape}Say none stated when appropriate. Do not label anything as
+keep exactly as it is written here. ${shortShape}Say none stated when appropriate. Do not label anything as
 reviewed.
 `,
-  brief: `${basePrompt}These are the notes of a meeting. Write a brief of them for a reader who has
-ten seconds. Use only what these notes say and add nothing. Write as one writes on a slip of paper: no
-full sentences except in in_short, no filler words, and a person's name only where it says who does
-something. The brief has exactly one item for each point of the notes, in the order of the notes: no
-point is left out, and no point is split into two items. It is short because each point is said in few
-words.
-in_short: at most two sentences and 35 words: what the meeting was about and what came of it.
-decisions: one item for each decision of the notes, in at most 8 words.
-action_items: one item for each action item of the notes: owner as written there, task in at most 8
+  merge: `${basePrompt}These are the notes of consecutive parts of one long meeting, in order, each
+written from its part alone. Combine them into one set of notes for the whole meeting. Use only what
+these notes say: add nothing, and write every name, number and date exactly as it is written here.
+${shape}Keep every decision, action item, open question and topic of the parts. Where parts say the same
+thing, say it once; where a later part settles a question raised earlier, say so rather than list it as
+open. Preserve the title, date and participants if supplied. Say none stated when appropriate. Do not
+label anything as reviewed.
+`,
+  brief: `${basePrompt}These are the notes of a meeting. Write a brief of them for a colleague who has
+a minute. Use only what these notes say and add nothing. Write in plain, natural language: short
+sentences or phrases that keep their small words (a, the, is, to), with no shorthand, abbreviations or
+dropped words, and a person's name where it says who does or said something. The brief has exactly one
+item for each point of the notes, in the order of the notes: no point is left out, and no point is
+split into two items.
+in_short: two or three sentences, at most 60 words: what the meeting was about and what came of it.
+decisions: one item for each decision of the notes, as one short sentence of at most 15 words.
+action_items: one item for each action item of the notes: owner as written there, task in at most 12
 words, due as written there or empty.
-open_questions: one item for each open question of the notes, in at most 10 words.
+open_questions: one item for each open question of the notes, as a question of at most 15 words.
 discussion: one item for each point of the discussion. topic names what the point is about in two to
-four words; gist says the main thing that was said about it in at most 12 words, and is not a sentence.
+five words; gist is one sentence of at most 20 words that says the main thing said about it, or where
+it was left.
 For every item, from is the number of the point of the notes it is taken from, counting the points of
 that part of the notes from 1; 0 if it is taken from several or from none. Leave a list empty if the
 notes have nothing for it. Do not label anything as reviewed.
@@ -225,12 +254,39 @@ export async function inTurn<Item, Result>(
   return results;
 }
 
-function findCodex(home: string): string | undefined {
+// Node's versions as nvm keeps them, newest first.
+function nvmFolders(home: string): string[] {
+  const versions = path.join(home, ".nvm", "versions", "node");
+  try {
+    return fs
+      .readdirSync(versions)
+      .toSorted((one, other) =>
+        other.localeCompare(one, undefined, {numeric: true}),
+      )
+      .map((version) => path.join(versions, version, "bin"));
+  } catch {
+    return [];
+  }
+}
+
+// The Codex command. An app opened from the Dock or the Finder does not get
+// the PATH of the person's shell, so the places Codex's installers put it
+// are looked in as well.
+function findCodex(
+  home: string,
+  searched = process.env.PATH ?? "",
+): string | undefined {
   return [
-    ...(process.env.PATH ?? "").split(path.delimiter),
+    ...searched.split(path.delimiter),
     path.join(home, ".local", "bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
+    path.join(home, ".npm-global", "bin"),
+    path.join(home, ".volta", "bin"),
+    path.join(home, "Library", "pnpm"),
+    path.join(home, ".local", "share", "pnpm"),
+    path.join(home, ".bun", "bin"),
+    ...nvmFolders(home),
   ]
     .filter((directory) => directory !== "")
     .map((directory) => path.join(directory, "codex"))
@@ -242,6 +298,57 @@ function findCodex(home: string): string | undefined {
         return false;
       }
     });
+}
+
+// What Codex runs with: the folder it is in comes first on the PATH, so that
+// a Codex installed with npm finds the Node it was installed with.
+function codexEnvironment(codex: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    PATH: [path.dirname(codex), process.env.PATH ?? ""]
+      .filter(Boolean)
+      .join(path.delimiter),
+  };
+}
+
+// Whether Codex is on this computer and signed in, as `codex login status`
+// says. `searched` is the PATH it is looked for in besides the places of
+// its installers.
+export async function codexStatus(options: {
+  home: string;
+  codex?: string | undefined;
+  searched?: string;
+  timeout?: number;
+}): Promise<"ready" | "missing" | "signed-out"> {
+  const codex = options.codex ?? findCodex(options.home, options.searched);
+  if (codex === undefined || !fs.existsSync(codex)) {
+    return "missing";
+  }
+
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawn(codex, ["login", "status"], {
+        stdio: "ignore",
+        env: codexEnvironment(codex),
+      });
+    } catch {
+      resolve("missing");
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, options.timeout ?? 20_000);
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve("missing");
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 ? "ready" : "signed-out");
+    });
+  });
 }
 
 // The MCP servers Codex is set up with, each of which is switched off for
@@ -377,6 +484,7 @@ export function codexModel(options: {
         const child = spawn(codex, command, {
           stdio: ["pipe", "ignore", "pipe"],
           detached: true,
+          env: codexEnvironment(codex),
         });
         running.add(child);
         // What Codex says of a failure is looked at here and goes nowhere.
@@ -577,10 +685,13 @@ async function summarized(
   text: string,
   model: Model,
 ): Promise<string> {
-  const once = async (part: string): Promise<string> => {
+  const once = async (
+    asked: "summary" | "notes" | "merge",
+    part: string,
+  ): Promise<string> => {
     const answer = z
       .object({summary_markdown: z.string()})
-      .safeParse(await model(kind, part));
+      .safeParse(await model(asked, part));
     if (
       !answer.success ||
       answer.data.summary_markdown.trim() === "" ||
@@ -594,13 +705,46 @@ async function summarized(
     return answer.data.summary_markdown.trim();
   };
 
-  // A long meeting is summarized part by part first, so that every part of
-  // it is represented and nothing is silently cut off.
+  if (text.length <= 90_000) {
+    return once(kind, text);
+  }
+
+  // A long meeting is written part by part first, so that every part of it
+  // is represented and nothing is silently cut off; the notes of the parts
+  // are then put together, every point of them kept.
+  const written = await inTurn(chunks(text), async (part) => once(kind, part));
   return once(
-    text.length > 90_000
-      ? (await inTurn(chunks(text), once)).join("\n\n")
-      : text,
+    "merge",
+    written
+      .map(
+        (notes, index) =>
+          `# Part ${index + 1} of ${written.length}\n\n${notes}`,
+      )
+      .join("\n\n"),
   );
+}
+
+// The notes of a meeting written again from what they were written from:
+// the transcript, or for a research meeting the transcript as censored.
+// What stands above the first part of the notes and the line that says
+// who wrote them stay as they are.
+export async function notesAgain(
+  notes: string,
+  source: string,
+  kind: "summary" | "notes",
+  model: Model,
+): Promise<string> {
+  const {all, start, closing} = partsOf(notes);
+  const written = lines(await summarized(kind, source, model));
+  const from = written.findIndex((line) => /^## \S/v.test(line));
+  if (from === -1) {
+    throw new MeetingError(
+      "The model's notes had no parts, so these were kept.",
+    );
+  }
+
+  const head = start === -1 ? written.slice(0, from) : all.slice(0, start);
+  return `${[...head, written.slice(from).join("\n").trim(), ...(closing === "" ? [] : ["", closing])].join("\n").trimEnd()}\n`;
 }
 
 // What a research meeting's shared version is made from: the passages to
@@ -669,7 +813,7 @@ function plain(text: string, most: number): string {
 // Which way of writing briefs this is. A brief written another way is
 // written anew, so that a change to what the model is asked reaches the
 // briefs that are already there.
-export const briefWay = 2;
+export const briefWay = 3;
 
 // A brief as it is kept, whoever wrote it: every piece on one line and
 // without marks, no item that says nothing, and no runaway list.
@@ -678,11 +822,11 @@ export function tidyBrief(given: SriBrief): SriBrief {
   const from = (one: {from: number}): number =>
     Number.isSafeInteger(one.from) && one.from > 0 ? one.from : 0;
   const short = (one: {text: string; from: number}) => ({
-    text: plain(one.text, 140),
+    text: plain(one.text, 200),
     from: from(one),
   });
   return {
-    inShort: plain(given.inShort, 400),
+    inShort: plain(given.inShort, 600),
     decisions: given.decisions
       .map((one) => short(one))
       .filter((one) => one.text !== "")
@@ -690,8 +834,11 @@ export function tidyBrief(given: SriBrief): SriBrief {
     actions: given.actions
       .map((one) => ({
         owner: plain(one.owner, 60),
-        task: plain(one.task, 140),
-        due: plain(one.due, 60),
+        task: plain(one.task, 200),
+        // "None stated" says no more than an empty place does.
+        due: /^(?:none|not|no date) stated\.?$/iv.test(one.due.trim())
+          ? ""
+          : plain(one.due, 60),
         from: from(one),
       }))
       .filter((one) => one.task !== "")
@@ -702,11 +849,11 @@ export function tidyBrief(given: SriBrief): SriBrief {
       .slice(0, most),
     discussion: given.discussion
       .map((one) => ({
-        topic: plain(one.topic, 50),
-        gist: plain(one.gist, 140),
+        topic: plain(one.topic, 60),
+        gist: plain(one.gist, 200),
         from: from(one),
       }))
-      .filter((one) => one.topic !== "")
+      .filter((one) => one.topic !== "" || one.gist !== "")
       .slice(0, most),
   };
 }

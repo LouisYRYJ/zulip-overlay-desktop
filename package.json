@@ -87,6 +87,12 @@
     "files": [
       "out/**/*"
     ],
+    "extraResources": [
+      {
+        "from": "build/google-client.json",
+        "to": "google-client.json"
+      }
+    ],
     "copyright": "©2020 Kandra Labs, Inc.; overlay ©2026 Iliad",
     "toolsets": {
       "appimage": "1.0.3"

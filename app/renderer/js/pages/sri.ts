@@ -18,6 +18,8 @@ import {
   type SriEvent,
   type SriLibrary,
   type SriMeeting,
+  type SriMeetingDownload,
+  type SriMeetingsStep,
   type SriProject,
   type SriQuestionDraft,
   type SriSchedule,
@@ -167,7 +169,15 @@ export class SriWorkspace {
   private editingText = false;
   private meetings: View["meetings"]; // The meetings, once read
   private waiting: number | undefined; // Meetings not finished with
+  // Whether new meetings arrive without anything more to set up, once known.
+  private meetingsSetUp: boolean | undefined;
   private meetingFilter: View["meetingFilter"] = "waiting";
+  private meetingQuery = ""; // What the meetings are searched for
+  private meetingHits: View["meetingHits"]; // The meetings found for it
+  private searchTimer: ReturnType<typeof setTimeout> | undefined;
+  private searches = 0; // Searches asked for: only the last one is shown
+  // The open meeting's notes being read.
+  private opened: Promise<void> = Promise.resolve();
   private meetingId: string | undefined; // The meeting whose page is open
   private meetingNotes: View["meetingNotes"]; // Its notes, once read
   private meetingTab: View["meetingTab"] = "brief";
@@ -182,6 +192,8 @@ export class SriWorkspace {
   private summaryTyped: {id: string; text: string} | undefined;
   private summaryTimer: ReturnType<typeof setTimeout> | undefined;
   private summaryShown = "";
+  // Changes to a brief that are on their way to being kept.
+  private briefSaves = 0;
   private summaryState = ""; // Whether what was typed is saved, in words
   private readonly digests = new Map<string, string>();
   // The parts of meetings' notes that the person folded or unfolded, by
@@ -235,9 +247,16 @@ export class SriWorkspace {
     // disconnecting it if that is what was asked.
     meetings: (id) => {
       void this.openMeetings(
-        (["check", "connect", "disconnect"] as const).find(
-          (first) => first === id,
-        ) ?? "list",
+        (
+          [
+            "check",
+            "connect",
+            "disconnect",
+            "client",
+            "codex",
+            "codex-page",
+          ] as const
+        ).find((first) => first === id) ?? "list",
       );
     },
     "meeting-tab": (id) => {
@@ -281,20 +300,64 @@ export class SriWorkspace {
       }
     },
     "meeting-shorten": () => {
-      void this.review(
+      void this.notesChanged(
         "shorten",
         "Shortened. The notes as they were are kept, and can be put back.",
         async (id, digest) =>
           ipcRenderer.invoke("sri-meeting-shorten", id, digest, false),
       );
     },
+    "meeting-rewrite": () => {
+      void this.notesChanged(
+        "rewrite",
+        "Written again. The notes as they were are kept, and can be put back.",
+        async (id, digest) =>
+          ipcRenderer.invoke("sri-meeting-rewrite", id, digest),
+      );
+    },
     "meeting-longer": () => {
-      void this.review(
+      void this.notesChanged(
         "longer",
-        "The longer notes are back.",
+        "The earlier notes are back.",
         async (id, digest) =>
           ipcRenderer.invoke("sri-meeting-shorten", id, digest, true),
       );
+    },
+    // Saves the side of the meeting's page that is open, as it stands:
+    // the brief, the notes, or the transcript as it is shown.
+    "meeting-download": () => {
+      const id = this.meetingId;
+      if (id === undefined) {
+        return;
+      }
+
+      const tab = this.meetingTab;
+      const shared =
+        this.meetingTranscript?.shared !== null &&
+        this.meetingTranscript?.shared !== undefined &&
+        !this.transcriptOriginal;
+      const what: SriMeetingDownload =
+        tab === "transcript"
+          ? shared
+            ? "transcript-shared"
+            : "transcript"
+          : tab;
+      void this.run(async () => {
+        // What was just typed is kept first, so that it is in the file.
+        await this.flushSummary();
+        if (tab === "brief") {
+          await this.saveBrief();
+        }
+
+        const saved = await ipcRenderer.invoke(
+          "sri-meeting-download",
+          id,
+          what,
+        );
+        if (saved !== null) {
+          this.notify(`Saved as ${saved.split(/[\/\\]/v).at(-1) ?? saved}.`);
+        }
+      });
     },
     "meeting-drive": (id) => {
       void this.publish(id, "drive");
@@ -310,10 +373,12 @@ export class SriWorkspace {
     },
     "meeting-filter": (id) => {
       this.meetingFilter = id === "all" ? "all" : "waiting";
+      // Choosing which meetings to list ends a search.
+      this.typedSearch("");
       this.render();
     },
     "show-meeting": (id) => {
-      this.navigate("meeting", id);
+      this.showMeeting(id);
     },
     "meeting-research": (id) => {
       void this.chooseResearch(id, true);
@@ -599,6 +664,39 @@ export class SriWorkspace {
         return;
       }
 
+      const add = event.target.closest<HTMLElement>("[data-add]");
+      if (add) {
+        // A point without words, at the end of the part the word stands
+        // at, or of the part it names.
+        const part =
+          add.dataset.add === ""
+            ? add.closest<HTMLElement>(".sri-brief-part")
+            : [...(add.closest(".sri-brief")?.children ?? [])].find(
+                (one): one is HTMLElement =>
+                  one instanceof HTMLElement &&
+                  one.dataset.part === add.dataset.add,
+              );
+        if (part) {
+          this.addBriefPoint(part);
+        }
+
+        return;
+      }
+
+      const drop = event.target.closest<HTMLElement>("[data-drop]");
+      if (drop) {
+        // A point of the brief is taken away.
+        const point = drop.closest<HTMLElement>(".sri-brief-point");
+        const part = point?.closest<HTMLElement>(".sri-brief-part");
+        point?.remove();
+        if (part) {
+          this.tidyBriefPart(part);
+        }
+
+        void this.saveBrief();
+        return;
+      }
+
       const more = event.target.closest<HTMLElement>("[data-more]");
       if (more) {
         // The point of the notes a point of the brief was taken from.
@@ -671,6 +769,11 @@ export class SriWorkspace {
         this.typedSummary(summary);
       } else if (target === this.command) {
         this.renderCommands();
+      } else if (
+        target instanceof HTMLInputElement &&
+        target.dataset.search !== undefined
+      ) {
+        this.typedSearch(target.value);
       } else if (!(target instanceof HTMLTextAreaElement)) {
         // Only the notes and the answer boxes are kept as they are typed.
       } else if (target.dataset.notes !== undefined) {
@@ -683,9 +786,19 @@ export class SriWorkspace {
         event.target.closest(".sri-brief-terse [data-field]")
       ) {
         // Leaving a piece of the brief keeps the brief as it now stands.
-        event.target
-          .closest(".sri-brief-point")
-          ?.classList.remove("sri-brief-fresh");
+        const point = event.target.closest(".sri-brief-point");
+        const part = point?.closest<HTMLElement>(".sri-brief-part");
+        point?.classList.remove("sri-brief-fresh");
+        if (
+          part &&
+          !(
+            event.relatedTarget instanceof Node &&
+            part.contains(event.relatedTarget)
+          )
+        ) {
+          this.tidyBriefPart(part);
+        }
+
         void this.saveBrief();
         return;
       }
@@ -831,6 +944,24 @@ export class SriWorkspace {
     });
     this.main.addEventListener("keydown", (event) => {
       if (
+        event.target instanceof HTMLInputElement &&
+        event.target.dataset.search !== undefined
+      ) {
+        // In the meetings' search, Enter opens the first meeting found and
+        // Escape empties it.
+        if (event.key === "Enter") {
+          event.preventDefault();
+          void this.openFirstHit();
+        } else if (event.key === "Escape" && event.target.value !== "") {
+          event.preventDefault();
+          event.target.value = "";
+          this.typedSearch("");
+        }
+
+        return;
+      }
+
+      if (
         event.target instanceof HTMLElement &&
         event.target.closest(".sri-brief-terse [data-field]") &&
         (event.key === "Enter" || event.key === "Backspace")
@@ -846,6 +977,11 @@ export class SriWorkspace {
       ) {
         // Enter in a box that is saved when left: leave it.
         event.target.blur();
+      } else if (
+        (event.key === "Enter" || event.key === "Backspace") &&
+        this.notesKey(event)
+      ) {
+        // A point of the notes was added, ended, joined or taken away.
       } else if (event.key === "Enter" || event.key === "Tab") {
         this.tableKey(event);
       }
@@ -914,11 +1050,8 @@ export class SriWorkspace {
     }
   }
 
-  // Reads the meetings, first doing what was asked: nothing, a look at
-  // Google for new ones, or connecting or disconnecting Google.
-  private async openMeetings(
-    first: "list" | "check" | "connect" | "disconnect" = "list",
-  ): Promise<void> {
+  // Reads the meetings, first doing what was asked (see SriMeetingsStep).
+  private async openMeetings(first: SriMeetingsStep = "list"): Promise<void> {
     const listed = (): boolean =>
       this.page === "meetings" || this.page === "meeting";
     if (first !== "list") {
@@ -942,7 +1075,102 @@ export class SriWorkspace {
       this.render();
     }
 
+    // What was searched for is searched for again among the meetings as
+    // they now are.
+    if (this.meetingQuery.trim() !== "" && this.searchTimer === undefined) {
+      void this.searchMeetings();
+    }
+
     void this.countMeetings();
+  }
+
+  // Words typed into the meetings' search: the meetings are searched once
+  // typing pauses, and listed as before once it is empty.
+  private typedSearch(value: string): void {
+    clearTimeout(this.searchTimer);
+    this.searchTimer = undefined;
+    const before = this.meetingQuery.trim();
+    this.meetingQuery = value;
+    if (value.trim() === "") {
+      this.searches += 1;
+      this.meetingHits = undefined;
+      if (before !== "" && this.page === "meetings") {
+        this.render();
+      }
+
+      return;
+    }
+
+    this.searchTimer = setTimeout(() => {
+      this.searchTimer = undefined;
+      void this.searchMeetings();
+    }, 200);
+  }
+
+  private async searchMeetings(): Promise<void> {
+    const query = this.meetingQuery.trim();
+    if (query === "") {
+      return;
+    }
+
+    this.searches += 1;
+    const asked = this.searches;
+    try {
+      const hits = await ipcRenderer.invoke("sri-meeting-search", query);
+      if (asked === this.searches) {
+        this.meetingHits = hits;
+        if (this.page === "meetings") {
+          this.render();
+        }
+      }
+    } catch (error) {
+      this.notify(reason(error), true);
+    }
+  }
+
+  // Enter in the search: the first meeting found, once it is.
+  private async openFirstHit(): Promise<void> {
+    if (this.searchTimer !== undefined) {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = undefined;
+      await this.searchMeetings();
+    }
+
+    const first = this.meetingHits?.[0];
+    if (
+      first !== undefined &&
+      this.meetingQuery.trim() !== "" &&
+      this.page === "meetings"
+    ) {
+      this.showMeeting(first.id);
+    }
+  }
+
+  // Opens a meeting. One found by a search opens on the side its words
+  // are on, as said for the transcript, with the find bar looking for them.
+  private showMeeting(id: string): void {
+    const hit =
+      this.meetingQuery.trim() === ""
+        ? undefined
+        : this.meetingHits?.find((one) => one.id === id);
+    this.navigate("meeting", id);
+    if (hit === undefined) {
+      return;
+    }
+
+    if (hit.side !== "brief") {
+      this.meetingTab = hit.side;
+      this.transcriptOriginal = hit.side === "transcript";
+      this.render();
+    }
+
+    // The notes are read, and then for the transcript side the transcript.
+    void this.opened.then(() => {
+      if (this.page === "meeting" && this.meetingId === id) {
+        this.unfoldNotes();
+        this.finder.show(hit.find);
+      }
+    });
   }
 
   // Whether the caret is in a meeting's notes, which must then not be
@@ -1101,6 +1329,22 @@ export class SriWorkspace {
     }
 
     return worked;
+  }
+
+  // The model wrote the notes again, or the earlier ones were put back.
+  // The notes are then read again, which has the brief written anew for
+  // them, unless a person changed it.
+  private async notesChanged(
+    busy: string,
+    done: string,
+    change: (id: string, digest: string) => Promise<View["meetingNotes"]>,
+  ): Promise<void> {
+    const id = this.meetingId;
+    const worked = await this.review(busy, done, change);
+    if (worked && id !== undefined && this.meetingId === id) {
+      await this.loadNotes(id);
+      this.render();
+    }
   }
 
   private async approve(name: string): Promise<void> {
@@ -1264,6 +1508,175 @@ export class SriWorkspace {
     await this.saving;
   }
 
+  // Enter and Backspace in a line of a meeting's notes; true if the key was
+  // dealt with here. A line is a piece of the page of its own (see
+  // sri-views.ts), so a new point has to be a new piece: Enter cuts the
+  // line at the caret, and after a point comes a point. Enter in a point
+  // without words ends the list instead. Backspace at the start of a line
+  // joins it to the line before; in a point without words it takes the
+  // point away. Tables have keys of their own (tableKey).
+  private notesKey(event: KeyboardEvent): boolean {
+    const selection = document.getSelection();
+    const at = selection?.anchorNode;
+    const line = (
+      at instanceof Element ? at : at?.parentElement
+    )?.closest<HTMLElement>("[data-summary] > :not(.sri-md-table)");
+    const box = line?.parentElement;
+    if (
+      !selection ||
+      !at ||
+      !line ||
+      !box ||
+      !selection.isCollapsed ||
+      event.isComposing ||
+      event.shiftKey
+    ) {
+      return false;
+    }
+
+    const caret = (within: Node, offset: number): void => {
+      const range = document.createRange();
+      range.setStart(within, offset);
+      range.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    };
+
+    // A line without words keeps its height by a line break.
+    const hold = (one: HTMLElement): void => {
+      if ((one.textContent ?? "") === "" && !one.querySelector("br")) {
+        one.append(document.createElement("br"));
+      }
+    };
+
+    const before = document.createRange();
+    before.selectNodeContents(line);
+    before.setEnd(at, selection.anchorOffset);
+    const head = before.toString();
+    const words = line.textContent ?? "";
+    const heading = line.classList.contains("sri-md-heading");
+    const point = heading ? null : /^(?<mark>\s*[*\-] )/v.exec(words);
+    const mark = point?.groups?.mark ?? "";
+    const bare = mark !== "" && words.trim() === mark.trim();
+
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (bare) {
+        // A point without words: the list ends here.
+        line.replaceChildren(document.createElement("br"));
+        line.classList.remove("sri-md-bullet");
+        caret(line, 0);
+        this.typedSummary(box);
+        return true;
+      }
+
+      const next = document.createElement("span");
+      next.className = "sri-md-line";
+      next.dataset.marks = (line.dataset.marks ?? "").startsWith(">")
+        ? "> "
+        : "";
+      if (head === "") {
+        // At the start of a line: an empty line above it. The line stays
+        // whole, so a heading keeps the mark that folds its part.
+        next.append(document.createElement("br"));
+        line.before(next);
+        this.typedSummary(box);
+        return true;
+      }
+
+      const rest = document.createRange();
+      rest.selectNodeContents(line);
+      rest.setStart(at, selection.anchorOffset);
+      // After a point, with the caret past its mark, comes a point.
+      const lead = head.length >= mark.length ? mark : "";
+      if (lead !== "") {
+        next.classList.add("sri-md-bullet");
+        next.append(lead);
+      }
+
+      const moved = rest.extractContents();
+      // A point cut in two at a space: the space is not carried over.
+      const start = moved.firstChild;
+      if (lead !== "" && start?.nodeType === Node.TEXT_NODE) {
+        start.textContent = (start.textContent ?? "").trimStart();
+      }
+
+      next.append(moved);
+
+      hold(line);
+      hold(next);
+      line.after(next);
+      const first = next.firstChild;
+      if (lead !== "" && first) {
+        caret(first, lead.length);
+      } else {
+        caret(next, 0);
+      }
+
+      this.typedSummary(box);
+      return true;
+    }
+
+    if (event.key !== "Backspace" || (head !== "" && !bare)) {
+      return false;
+    }
+
+    // At the start of a line, or in a point without words. A heading
+    // stays a line of its own; so does a line under a table, or under
+    // lines that are folded away.
+    event.preventDefault();
+    const above = line.previousElementSibling;
+    if (
+      heading ||
+      !(above instanceof HTMLElement) ||
+      above.classList.contains("sri-md-table") ||
+      above.classList.contains("sri-md-folded") ||
+      above.classList.contains("sri-md-gap")
+    ) {
+      if (bare) {
+        line.replaceChildren(document.createElement("br"));
+        line.classList.remove("sri-md-bullet");
+        caret(line, 0);
+        this.typedSummary(box);
+      }
+
+      return true;
+    }
+
+    if (bare) {
+      line.remove();
+      for (const filler of above.querySelectorAll("br")) {
+        filler.remove();
+      }
+
+      caret(above, above.childNodes.length);
+      hold(above);
+    } else if ((above.textContent ?? "") === "") {
+      // An empty line above: it goes, and this line moves up.
+      above.remove();
+    } else {
+      for (const filler of above.querySelectorAll("br")) {
+        filler.remove();
+      }
+
+      const joint = above.childNodes.length;
+      above.append(
+        ...[...line.childNodes].filter(
+          (child) =>
+            !(child instanceof Element) ||
+            (!child.classList.contains("sri-md-fold") &&
+              child.nodeName !== "BR"),
+        ),
+      );
+      line.remove();
+      caret(above, joint);
+      hold(above);
+    }
+
+    this.typedSummary(box);
+    return true;
+  }
+
   // Inside a table in a meeting's notes the keys do what they do in a
   // table: Enter starts a row below, Tab goes to the next cell and after
   // the last one starts a row, Shift+Tab goes back. A row left empty is
@@ -1325,6 +1738,7 @@ export class SriWorkspace {
       return;
     }
 
+    this.briefSaves += 1;
     try {
       this.took(
         id,
@@ -1334,6 +1748,13 @@ export class SriWorkspace {
     } catch (error) {
       this.notify(reason(error), true);
       return;
+    } finally {
+      this.briefSaves -= 1;
+    }
+
+    // A later change is on its way: the page is seen to once that is kept.
+    if (this.briefSaves > 0) {
+      return;
     }
 
     // The page must show what was kept, or the next change would be read
@@ -1341,16 +1762,19 @@ export class SriWorkspace {
     // what was known before, while the brief was on its way. It is not
     // drawn under a caret that is still in the brief, where the page is
     // the later of the two; nor under one in some other box, unless the
-    // page is behind.
+    // page is behind. The page itself, which takes the focus when empty
+    // space is clicked, is no such box.
     const now = this.main.querySelector(":scope > .sri-brief-terse");
     const behind =
       now !== null &&
       JSON.stringify(readBrief(now)) !==
         JSON.stringify(this.meetingNotes?.brief);
+    const active = document.activeElement;
+    const elsewhere = active !== this.main && this.main.contains(active);
     if (
       this.meetingId === id &&
       !this.typingNotes() &&
-      (behind || !this.main.contains(document.activeElement))
+      (behind || !elsewhere)
     ) {
       this.render();
     }
@@ -1361,32 +1785,13 @@ export class SriWorkspace {
   // nothing in it takes the point away.
   private briefKey(event: KeyboardEvent, piece: HTMLElement): void {
     const row = piece.closest<HTMLElement>(".sri-brief-point");
+    const part = row?.closest<HTMLElement>(".sri-brief-part");
     if (event.key === "Enter") {
       event.preventDefault();
-      if (!row) {
+      if (row && part) {
+        this.addBriefPoint(part, row);
+      } else {
         piece.blur();
-        return;
-      }
-
-      const next = row.cloneNode(true);
-      if (next instanceof HTMLElement) {
-        next.dataset.from = "0";
-        next.classList.remove("sri-open");
-        for (const part of next.querySelectorAll(
-          ":scope > :not([data-field])",
-        )) {
-          part.remove();
-        }
-
-        for (const part of next.querySelectorAll(":scope > [data-field]")) {
-          part.textContent = "";
-        }
-
-        // A point without words is not shown; this one is, until it is
-        // left, or the caret could not be put in it.
-        next.classList.add("sri-brief-fresh");
-        row.after(next);
-        next.querySelector<HTMLElement>(":scope > [data-field]")?.focus();
       }
 
       return;
@@ -1411,9 +1816,50 @@ export class SriWorkspace {
         document.getSelection()?.selectAllChildren(last);
         document.getSelection()?.collapseToEnd();
       } else {
+        if (part) {
+          this.tidyBriefPart(part);
+        }
+
         void this.saveBrief();
       }
     }
+  }
+
+  // A point without words in a part of the brief, under the given point or
+  // at the end of the part, with the caret in it. It is made of the point
+  // without words that comes with every part (see writtenBrief). A point
+  // without words is not shown; this one is, until it is left, or the
+  // caret could not be put in it.
+  private addBriefPoint(part: HTMLElement, under?: HTMLElement): void {
+    const blank = part
+      .querySelector<HTMLTemplateElement>(":scope > template")
+      ?.content.firstElementChild?.cloneNode(true);
+    const list = part.querySelector(":scope > .sri-brief-points");
+    if (!list || !(blank instanceof HTMLElement)) {
+      return;
+    }
+
+    blank.classList.add("sri-brief-fresh");
+    part.classList.remove("sri-brief-none");
+    if (under) {
+      under.after(blank);
+    } else {
+      list.append(blank);
+    }
+
+    blank.querySelector<HTMLElement>(":scope > [data-field]")?.focus();
+  }
+
+  // A part of the brief is shown while one of its points has words.
+  private tidyBriefPart(part: HTMLElement): void {
+    part.classList.toggle(
+      "sri-brief-none",
+      [
+        ...part.querySelectorAll(
+          ":scope > .sri-brief-points :is(.sri-brief-what, .sri-brief-topic)",
+        ),
+      ].every((one) => (one.textContent ?? "").trim() === ""),
+    );
   }
 
   // The name a part of a meeting's notes is remembered under.
@@ -1480,10 +1926,11 @@ export class SriWorkspace {
 
   // The count beside "Meetings", put in place without drawing the page.
   private async countMeetings(): Promise<void> {
-    const before = this.waiting;
+    const before = [this.waiting, this.meetingsSetUp];
     try {
-      this.waiting =
-        (await ipcRenderer.invoke("sri-meetings-waiting")) ?? undefined;
+      const {count, ready} = await ipcRenderer.invoke("sri-meetings-waiting");
+      this.waiting = count ?? undefined;
+      this.meetingsSetUp = ready;
     } catch {
       this.waiting = undefined;
     }
@@ -1495,8 +1942,12 @@ export class SriWorkspace {
       count.textContent = String(this.waiting ?? "");
     }
 
-    // The overview says how many meetings wait; draw it with the new count.
-    if (this.page === "home" && this.waiting !== before) {
+    // The overview says how many meetings wait, or that they are to be set
+    // up; draw it with what is new.
+    if (
+      this.page === "home" &&
+      (this.waiting !== before[0] || this.meetingsSetUp !== before[1])
+    ) {
       this.render();
     }
   }
@@ -1513,7 +1964,7 @@ export class SriWorkspace {
       this.transcriptOriginal = false;
       this.selected = "";
       this.summaryState = "";
-      void this.loadNotes(id);
+      this.opened = this.loadNotes(id);
     }
 
     if (page === "project" && id !== undefined) {
@@ -1745,13 +2196,40 @@ export class SriWorkspace {
 
   // ------------------------------------------------------------- drawing
 
+  // The meetings' search keeps the caret where it was as the list under it
+  // is drawn again: where it is before, and put back after.
+  private searchCaret():
+    {start: number | null; end: number | null} | undefined {
+    const active = document.activeElement;
+    return active instanceof HTMLInputElement &&
+      active.dataset.search !== undefined &&
+      this.main.contains(active)
+      ? {start: active.selectionStart, end: active.selectionEnd}
+      : undefined;
+  }
+
+  private putSearch(
+    caret: {start: number | null; end: number | null} | undefined,
+  ): void {
+    const search = this.main.querySelector<HTMLInputElement>("[data-search]");
+    if (search) {
+      search.value = this.meetingQuery;
+      if (caret) {
+        search.focus();
+        search.setSelectionRange(caret.start, caret.end);
+      }
+    }
+  }
+
   private render(): void {
     if (this.page === "project" && !this.project()) {
       this.page = "projects";
     }
 
     const view = this.view();
+    const searching = this.searchCaret();
     this.main.innerHTML = panels[this.page](view).html;
+    this.putSearch(searching);
     const summary = this.main.querySelector<HTMLElement>("[data-summary]");
     if (summary && this.summaryTyped?.id !== summary.dataset.summary) {
       this.summaryShown = summaryMarkdown(summary);
@@ -1857,8 +2335,11 @@ export class SriWorkspace {
       eventId: this.eventId,
       editingText: this.editingText,
       waiting: this.waiting,
+      meetingsSetUp: this.meetingsSetUp,
       meetings: this.meetings,
       meetingFilter: this.meetingFilter,
+      meetingQuery: this.meetingQuery,
+      meetingHits: this.meetingHits,
       meetingId: this.meetingId,
       meetingTab: this.meetingTab,
       meetingNotes: this.meetingNotes,

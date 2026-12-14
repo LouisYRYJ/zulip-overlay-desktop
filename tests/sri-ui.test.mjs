@@ -85,6 +85,25 @@ dom.window.Highlight = class {
 dom.window.CSS = {highlights: new Map()};
 
 const store = new SriStore(path.join(directory, "library"));
+// A sprint and an event of the person's own, for the bar to count down to:
+// a new library has neither.
+store.act({
+  type: "save-sprint",
+  sprint: {
+    label: "the sprint",
+    start: toDay(addDays(new Date(), -5)),
+    end: toDay(addDays(new Date(), 23)),
+  },
+});
+store.act({
+  type: "save-event",
+  id: null,
+  label: "Group retreat",
+  date: toDay(addDays(new Date(), 10)),
+  end: toDay(addDays(new Date(), 12)),
+  place: "",
+  detail: "",
+});
 const paper = path.join(directory, "Attention_notes.md");
 await fs.writeFile(paper, "# Attention\nResearch notes.");
 const opened = [];
@@ -94,6 +113,11 @@ const copied = []; // Text sent to the clipboard
 // computer, with Google connected or not.
 const meetingsAsked = [];
 let googleConnected = false;
+// What else meetings need, as the main process would find it, and what
+// Codex is found to be when it is looked for again.
+const meetingsSetup = {client: "own", codex: "ready"};
+let codexAfterCheck = "ready";
+let waitingReady = true; // What the overview is told
 const heard = {}; // What the page listens for from the main process
 // Three meetings as they would be listed, and the notes of the first.
 const unknown = {value: null, by: null, reason: ""};
@@ -185,6 +209,8 @@ const said = [
 ].join("\n");
 const meetingCalls = [];
 let longNotes = ""; // A meeting's notes as they were before being shortened
+// Where a transcript is saved; null as when no file was picked.
+let savedTo = "/home/ada/Downloads/2026-11-04 Features.md";
 const readerAsked = []; // What an artifact's own page was asked to find
 // What was said, without what is censored.
 const sharedTranscript = () => {
@@ -246,10 +272,30 @@ Object.defineProperties(globalThis, {
 
         case "sri-meetings-open": {
           meetingsAsked.push(argument);
-          if (argument === "connect") {
-            googleConnected = true;
-          } else if (argument === "disconnect") {
-            googleConnected = false;
+          switch (argument) {
+            case "connect": {
+              googleConnected = true;
+              break;
+            }
+
+            case "disconnect": {
+              googleConnected = false;
+              break;
+            }
+
+            case "client": {
+              meetingsSetup.client = "own";
+              break;
+            }
+
+            case "codex": {
+              meetingsSetup.codex = codexAfterCheck;
+              break;
+            }
+
+            default: {
+              break;
+            }
           }
 
           return {
@@ -257,6 +303,7 @@ Object.defineProperties(globalThis, {
             connected: googleConnected,
             meetings: structuredClone(meetingList),
             problem: "",
+            setup: {...meetingsSetup},
           };
         }
 
@@ -267,6 +314,53 @@ Object.defineProperties(globalThis, {
           }
 
           return structuredClone(meetingNotes);
+        }
+
+        case "sri-meeting-download": {
+          const [what] = rest;
+          meetingCalls.push(["download", argument, what]);
+          return savedTo;
+        }
+
+        case "sri-meeting-rewrite": {
+          const [digest] = rest;
+          meetingCalls.push(["rewrite", argument, digest]);
+          if (digest !== meetingNotes.digest) {
+            throw new Error("This version changed. Open the meeting again.");
+          }
+
+          if (!meetingNotes.longer) {
+            longNotes = meetingNotes.summary;
+          }
+
+          return changedNotes({
+            summary:
+              "# Features of tree tensor networks\n\n## In short\n\nWritten again from the transcript, in full sentences.\n\n## Discussion\n\n- **Plots** were shown and talked through.\n",
+            approved: false,
+            longer: true,
+          });
+        }
+
+        case "sri-meeting-search": {
+          meetingCalls.push(["search", argument]);
+          return argument.includes("nothing")
+            ? []
+            : [
+                {
+                  id: "records/a/transcripts/1",
+                  side: "transcript",
+                  find: "sweep",
+                  line: "Ada [0:00:05]: We should talk about the offer before the sweep.",
+                  counts: {brief: 0, notes: 1, transcript: 2},
+                },
+                {
+                  id: "records/c/transcripts/3",
+                  side: "brief",
+                  find: "sweep",
+                  line: "",
+                  counts: {brief: 0, notes: 0, transcript: 0},
+                },
+              ];
         }
 
         case "sri-meeting-transcript": {
@@ -412,7 +506,7 @@ Object.defineProperties(globalThis, {
         }
 
         case "sri-meetings-waiting": {
-          return 3;
+          return {count: 3, ready: waitingReady};
         }
 
         default: {
@@ -1181,6 +1275,16 @@ test("an event has a page with what is known about it, reached from the bar and 
   );
 });
 
+// The steps of setting meetings up: whether each is done, and its title.
+const setupSteps = () =>
+  $$(".sri-setup-step").map((step) => [
+    step.dataset.done,
+    step
+      .querySelector(".sri-setup-title")
+      .textContent.replaceAll(/\s+/gv, " ")
+      .trim(),
+  ]);
+
 test("meetings are listed, and Google is connected from the list", async (t) => {
   // The count of meetings still waiting is beside the panel's name.
   t.assert.strictEqual(
@@ -1208,11 +1312,20 @@ test("meetings are listed, and Google is connected from the list", async (t) => 
   t.assert.strictEqual($$(".sri-rows .sri-row").length, 3);
   await click('.sri-segment[data-id="waiting"]');
 
-  // Meetings already here are listed without Google; connecting it is what
-  // makes new ones arrive, and it can be asked to look at once.
-  t.assert.match(text(".sri-detail-foot"), /Google is not connected/v);
+  // Meetings already here are listed without Google. Until it is
+  // connected, the steps of setting meetings up stand above them, the
+  // others marked done.
+  t.assert.deepStrictEqual(setupSteps(), [
+    ["true", "Google client description · chosen"],
+    ["false", "Your Google account"],
+    ["true", "Codex, which writes the notes · installed and signed in"],
+  ]);
+  t.assert.strictEqual($(".sri-detail-foot"), null);
   await click('[data-act="meetings"][data-id="connect"]');
   t.assert.strictEqual(meetingsAsked.at(-1), "connect");
+  // Connecting it is what makes new ones arrive, and it can be asked to
+  // look at once.
+  t.assert.strictEqual($(".sri-setup"), null);
   t.assert.match(text(".sri-detail-foot"), /Google Meet is connected/v);
   await click('[data-act="meetings"][data-id="check"]');
   t.assert.strictEqual(meetingsAsked.at(-1), "check");
@@ -1407,11 +1520,16 @@ test("the brief the model wrote is a few words a point, with the notes one click
   heard["sri-meetings-changed"]();
   await flush();
   t.assert.strictEqual($(".sri-brief-note"), null);
+  // The brief can be saved to a file, as it stands.
+  await click('[data-act="meeting-download"]');
+  t.assert.deepStrictEqual(calls("download").at(-1).slice(2), ["brief"]);
+  t.assert.match(text(".sri-status"), /^Saved as /v);
+  // A part without points is on the page, but not shown.
   t.assert.deepStrictEqual(
-    $$(".sri-brief-heading").map((heading) =>
-      heading.textContent.replaceAll(/\s+/gv, " ").trim(),
+    $$(".sri-brief-part:not(.sri-brief-none) > .sri-brief-heading").map(
+      (heading) => heading.textContent.replaceAll(/\s+/gv, " ").trim(),
     ),
-    ["Decisions 1", "Action items 1", "Discussion 2"],
+    ["Decisions 1 Add", "Action items 1 Add", "Discussion 2 Add"],
   );
   // What the meeting came to stands apart, above the parts; and the
   // points that stand alone on their lines are numbered.
@@ -1423,7 +1541,7 @@ test("the brief the model wrote is a few words a point, with the notes one click
     $$(".sri-brief-points").map((list) =>
       list.classList.contains("sri-brief-numbered"),
     ),
-    [true, false, false],
+    [true, false, true, false],
   );
   const points = () =>
     $$(".sri-brief-point").map((point) =>
@@ -1509,7 +1627,7 @@ test("the brief the model wrote is a few words a point, with the notes one click
     [
       added.dataset.from,
       added.querySelector("[data-more]"),
-      added.textContent.trim(),
+      added.querySelector("[data-field]").textContent,
     ],
     ["0", null, ""],
   );
@@ -1535,6 +1653,91 @@ test("the brief the model wrote is a few words a point, with the notes one click
   t.assert.deepStrictEqual(briefSaves().at(-1)[2].decisions, [
     {text: "Test the second feature first", from: 2},
   ]);
+  // Nothing has to be known about keys. The word at the end of a part's
+  // heading adds a point at its end, with the caret in it.
+  await click('[data-part="decisions"] [data-add]');
+  const put = $$('[data-part="decisions"] .sri-brief-point').at(-1);
+  t.assert.strictEqual(put.classList.contains("sri-brief-fresh"), true);
+  t.assert.strictEqual(
+    document.activeElement,
+    put.querySelector("[data-field]"),
+  );
+  put.querySelector("[data-field]").textContent = "Plots from the rerun";
+  // The caret leaves for the page itself, as on a click on empty space:
+  // the brief is kept and drawn afresh, and the heading counts the point.
+  $(".sri-main").focus();
+  await leave(put.querySelector("[data-field]"));
+  t.assert.deepStrictEqual(briefSaves().at(-1)[2].decisions, [
+    {text: "Test the second feature first", from: 2},
+    {text: "Plots from the rerun", from: 0},
+  ]);
+  t.assert.match(
+    $('[data-part="decisions"] .sri-brief-heading').textContent,
+    /Decisions\s+2\s/v,
+  );
+  // The mark at the end of a point takes it away, and that is kept.
+  const kept = $$('[data-part="decisions"] .sri-brief-point').at(-1);
+  t.assert.strictEqual(
+    kept.querySelector("[data-field]").textContent,
+    "Plots from the rerun",
+  );
+  await click(kept.querySelector("[data-drop]"));
+  t.assert.strictEqual(kept.isConnected, false);
+  t.assert.deepStrictEqual(briefSaves().at(-1)[2].decisions, [
+    {text: "Test the second feature first", from: 2},
+  ]);
+  t.assert.ok(
+    $$(".sri-brief-terse .sri-brief-point").every(
+      (point) => point.querySelector("[data-drop]") !== null,
+    ),
+  );
+  // A part without points is not shown. It is named under the brief, and
+  // a click there starts its first point.
+  const questions = () => $('[data-part="questions"]');
+  const shown = () => !questions().classList.contains("sri-brief-none");
+  t.assert.strictEqual(shown(), false);
+  t.assert.deepStrictEqual(
+    $$(".sri-brief-adds [data-add]").map((one) => one.textContent.trim()),
+    ["Open question"],
+  );
+  await click('.sri-brief-adds [data-add="questions"]');
+  t.assert.strictEqual(shown(), true);
+  const asked = questions().querySelector(
+    ":scope .sri-brief-point [data-field]",
+  );
+  t.assert.strictEqual(document.activeElement, asked);
+  // Left without words, the part is put away again and nothing is sent.
+  const sent = briefSaves().length;
+  await leave(asked);
+  t.assert.strictEqual(shown(), false);
+  t.assert.strictEqual(briefSaves().length, sent);
+  await click('.sri-brief-adds [data-add="questions"]');
+  const again = $$('[data-part="questions"] [data-field]').at(-1);
+  again.textContent = "Does it hold at another width?";
+  await leave(again);
+  t.assert.strictEqual(shown(), true);
+  t.assert.deepStrictEqual(briefSaves().at(-1)[2].questions, [
+    {text: "Does it hold at another width?", from: 0},
+  ]);
+  await click(again.closest(".sri-brief-point").querySelector("[data-drop]"));
+  t.assert.deepStrictEqual(briefSaves().at(-1)[2].questions, []);
+  t.assert.strictEqual(shown(), false);
+  // A discussion point may be typed without its topic: it is kept.
+  const topic = () =>
+    $('[data-part="discussion"] .sri-brief-point [data-field="topic"]');
+  topic().textContent = "";
+  await leave(topic());
+  t.assert.deepStrictEqual(briefSaves().at(-1)[2].discussion[0], {
+    topic: "",
+    gist: "left as written",
+    from: 1,
+  });
+  topic().textContent = "An odd mark";
+  await leave(topic());
+  t.assert.strictEqual(
+    briefSaves().at(-1)[2].discussion[0].topic,
+    "An odd mark",
+  );
   // What the meeting came to is typed into as well; Enter ends the typing.
   const gist = $(".sri-brief-gist");
   gist.textContent = "The second feature comes first.";
@@ -1800,10 +2003,29 @@ test("a research meeting is censored, approved and saved on its own page", async
   t.assert.strictEqual(text(".sri-removed"), "removed: hiring");
   t.assert.doesNotMatch(text(".sri-transcript"), /the offer/v);
   t.assert.match(text(".sri-block-bar"), /As shared/v);
+  // The transcript can be saved to a file, as it is shown.
+  await click('[data-act="meeting-download"]');
+  t.assert.deepStrictEqual(calls("download").at(-1), [
+    "download",
+    id,
+    "transcript-shared",
+  ]);
+  t.assert.strictEqual(text(".sri-status"), "Saved as 2026-11-04 Features.md.");
   await click('[data-act="transcript-version"][data-id="original"]');
   t.assert.match(text(".sri-transcript"), /talk about the offer before/v);
   t.assert.strictEqual($(".sri-censor-selection"), null);
   t.assert.match(text(".sri-block-bar"), /never leaves this computer/v);
+  // No file picked, nothing said.
+  savedTo = null;
+  $(".sri-status").textContent = "";
+  await click('[data-act="meeting-download"]');
+  t.assert.deepStrictEqual(calls("download").at(-1), [
+    "download",
+    id,
+    "transcript",
+  ]);
+  t.assert.strictEqual(text(".sri-status"), "");
+  savedTo = "/home/ada/Downloads/2026-11-04 Features.md";
   await click('[data-act="transcript-version"][data-id="shared"]');
 
   // Words selected in the shared transcript can be censored too.
@@ -2026,6 +2248,170 @@ test("words are found on the page that is open, without changing it", async (t) 
   t.assert.strictEqual($(".sri-find").hidden, false);
   t.assert.strictEqual(count(), "Cannot search a PDF here");
   t.assert.strictEqual(readerAsked.length, 5);
+});
+
+test("meetings are searched for words, and one found opens where they are", async (t) => {
+  key(".sri-find-input", "Escape");
+  await click('.sri-nav-item[data-go="meetings"]');
+  const pressed = () =>
+    $$(".sri-segment").map((one) => one.getAttribute("aria-pressed"));
+  // Typed words are searched for once typing pauses, among all meetings.
+  $("[data-search]").focus();
+  fill("[data-search]", "Sweep");
+  t.assert.strictEqual(calls("search").length, 0);
+  await wait(250);
+  await flush();
+  t.assert.deepStrictEqual(calls("search"), [["search", "Sweep"]]);
+  t.assert.deepStrictEqual(
+    $$(".sri-rows .sri-row-title").map((title) => title.textContent),
+    ["Features of tree tensor networks", "An older call"],
+  );
+  t.assert.strictEqual(
+    text(".sri-hits-count").trim(),
+    "2 meetings mention “Sweep”",
+  );
+  t.assert.deepStrictEqual(pressed(), ["false", "false"]);
+  // Each says where the words are, with a line they are in marked.
+  t.assert.strictEqual(text(".sri-hit-where"), "Notes 1 · Transcript 2");
+  t.assert.strictEqual(
+    text(".sri-hit"),
+    "Ada [0:00:05]: We should talk about the offer before the sweep.",
+  );
+  t.assert.deepStrictEqual(
+    $$(".sri-hit-mark").map((one) => one.textContent),
+    ["sweep"],
+  );
+  // The list was drawn again under the caret, which stayed in the box.
+  t.assert.strictEqual(document.activeElement, $("[data-search]"));
+  t.assert.strictEqual($("[data-search]").value, "Sweep");
+
+  // A meeting found opens on the side its words are on, the transcript as
+  // said, with the find bar marking them.
+  await click($$(".sri-rows .sri-row-main")[0]);
+  await flush();
+  t.assert.strictEqual(
+    $('[data-act="meeting-tab"][data-id="transcript"]').getAttribute(
+      "aria-pressed",
+    ),
+    "true",
+  );
+  t.assert.match(text(".sri-block-label").trim(), /^As said/v);
+  t.assert.strictEqual($(".sri-find").hidden, false);
+  t.assert.strictEqual($(".sri-find-input").value, "sweep");
+  t.assert.deepStrictEqual(marked("sri-find"), ["sweep"]);
+  key(".sri-find-input", "Escape");
+  // Back at the list, the search is as it was.
+  await click('[data-act="back"]');
+  t.assert.strictEqual($("[data-search]").value, "Sweep");
+  t.assert.strictEqual($$(".sri-rows .sri-row").length, 2);
+
+  // Words no meeting holds say so.
+  fill("[data-search]", "nothing like it");
+  await wait(250);
+  await flush();
+  t.assert.strictEqual(
+    text(".sri-empty").trim(),
+    "No meeting mentions “nothing like it”.",
+  );
+  // Escape empties the search: the meetings are listed as before.
+  key("[data-search]", "Escape");
+  await flush();
+  t.assert.strictEqual($("[data-search]").value, "");
+  t.assert.strictEqual($(".sri-hits-count"), null);
+  t.assert.deepStrictEqual(pressed(), ["false", "true"]);
+  // Choosing which meetings to list ends a search too.
+  fill("[data-search]", "sweep");
+  await click('.sri-segment[data-id="waiting"]');
+  t.assert.strictEqual($("[data-search]").value, "");
+  t.assert.deepStrictEqual(pressed(), ["true", "false"]);
+  await wait(250);
+  await flush();
+  t.assert.strictEqual($(".sri-hits-count"), null);
+
+  // Enter opens the first meeting found, without waiting for the pause.
+  const asked = calls("search").length;
+  fill("[data-search]", "sweep");
+  key("[data-search]", "Enter");
+  await flush();
+  t.assert.strictEqual(calls("search").length, asked + 1);
+  t.assert.strictEqual(text(".sri-title"), "Features of tree tensor networks");
+  key(".sri-find-input", "Escape");
+  await click('.sri-nav-item[data-go="meetings"]');
+  fill("[data-search]", "");
+  await flush();
+  t.assert.strictEqual($(".sri-hits-count"), null);
+});
+
+test("someone new is led from the overview through setting meetings up", async (t) => {
+  // Nothing is in place: no client description, no Google, no Codex.
+  meetingsSetup.client = "missing";
+  meetingsSetup.codex = "missing";
+  googleConnected = false;
+  waitingReady = false;
+  await click('.sri-nav-item[data-go="home"]');
+  heard["sri-meetings-changed"]();
+  await flush();
+  // The overview says so, among what waits for the person.
+  const row = $('.sri-main .sri-row-main[data-go="meetings"]');
+  t.assert.match(
+    row.textContent.replaceAll(/\s+/gv, " "),
+    /Set up meetings, so that your Google Meet meetings arrive here with notes/v,
+  );
+  await click(row);
+  t.assert.strictEqual(text(".sri-title"), "Meetings");
+  t.assert.deepStrictEqual(
+    setupSteps().map(([done]) => done),
+    ["false", "false", "false"],
+  );
+  // Google cannot be connected before the client description is chosen.
+  t.assert.strictEqual(
+    $('[data-act="meetings"][data-id="connect"]').disabled,
+    true,
+  );
+  t.assert.match(text(".sri-setup"), /ask a colleague/iv);
+  t.assert.match(
+    text(".sri-setup"),
+    /npm install -g @openai\/codex.+codex login/sv,
+  );
+  await click('[data-act="meetings"][data-id="client"]');
+  t.assert.strictEqual(meetingsAsked.at(-1), "client");
+  t.assert.deepStrictEqual(
+    setupSteps().map(([done]) => done),
+    ["true", "false", "false"],
+  );
+  t.assert.strictEqual(
+    $('[data-act="meetings"][data-id="connect"]').disabled,
+    false,
+  );
+
+  // Codex found but not signed in says how to sign in; looked for again
+  // once it is, it is done.
+  codexAfterCheck = "signed-out";
+  await click('[data-act="meetings"][data-id="codex"]');
+  t.assert.match(text(".sri-setup"), /installed but not signed in/v);
+  await click('[data-act="meetings"][data-id="codex-page"]');
+  t.assert.strictEqual(meetingsAsked.at(-1), "codex-page");
+  codexAfterCheck = "ready";
+  await click('[data-act="meetings"][data-id="codex"]');
+  t.assert.deepStrictEqual(
+    setupSteps().map(([done]) => done),
+    ["true", "false", "true"],
+  );
+
+  // Once Google is connected the steps give way to the meetings.
+  await click('[data-act="meetings"][data-id="connect"]');
+  t.assert.strictEqual($(".sri-setup"), null);
+  t.assert.match(text(".sri-detail-foot"), /Google Meet is connected/v);
+  waitingReady = true;
+  heard["sri-meetings-changed"]();
+  await flush();
+  await click('.sri-nav-item[data-go="home"]');
+  t.assert.strictEqual(
+    $('.sri-main .sri-row-main[data-go="meetings"] .sri-todo-count')
+      .textContent,
+    "3",
+  );
+  await click('.sri-nav-item[data-go="meetings"]');
 });
 
 test("artifacts are listed as self-made or context, once one has said which", async (t) => {
@@ -2397,13 +2783,52 @@ test("long notes are folded down to what matters, part by part", async (t) => {
     headings().map((heading) => heading.textContent),
     ["Features of tree tensor networks", "In short", "Discussion"],
   );
-  t.assert.strictEqual($('[data-act="meeting-shorten"]'), null);
+  t.assert.strictEqual(
+    text('[data-act="meeting-longer"]').trim(),
+    "Put the earlier notes back",
+  );
   await click('[data-act="meeting-longer"]');
   t.assert.strictEqual(calls("shorten").at(-1)[3], true);
-  t.assert.match(text(".sri-status"), /The longer notes are back/v);
+  t.assert.match(text(".sri-status"), /The earlier notes are back/v);
   t.assert.match(text(".sri-summary-view"), /survive another seed/v);
   t.assert.strictEqual($('[data-act="meeting-longer"]'), null);
   t.assert.notStrictEqual($('[data-act="meeting-shorten"]'), null);
+
+  // The notes can be saved to a file as they stand: what was just typed
+  // is kept first, so that it is in the file.
+  typeInto(
+    $$(".sri-md-line").find((line) => line.textContent.startsWith("- Does it")),
+    "- Does it survive another seed, and a third?",
+  );
+  const typed = saves().length;
+  await click('[data-act="meeting-download"]');
+  t.assert.strictEqual(saves().length, typed + 1);
+  t.assert.deepStrictEqual(calls("download").at(-1).slice(2), ["notes"]);
+  const order = meetingCalls.map(([name]) => name);
+  t.assert.ok(order.lastIndexOf("save") < order.lastIndexOf("download"));
+
+  // Or it writes them again from the transcript; the notes as they were
+  // are kept and can be put back just the same.
+  t.assert.strictEqual(
+    text('[data-act="meeting-rewrite"]').trim(),
+    "Write again",
+  );
+  t.assert.match(
+    $('[data-act="meeting-rewrite"]').title,
+    /again from the transcript/v,
+  );
+  await click('[data-act="meeting-rewrite"]');
+  t.assert.deepStrictEqual(calls("rewrite").at(-1).slice(0, 2), [
+    "rewrite",
+    "records/a/transcripts/1",
+  ]);
+  t.assert.match(
+    text(".sri-status"),
+    /Written again\. The notes as they were/v,
+  );
+  t.assert.match(text(".sri-summary-view"), /in full sentences/v);
+  await click('[data-act="meeting-longer"]');
+  t.assert.match(text(".sri-summary-view"), /survive another seed/v);
 
   // Finding words unfolds everything, so that they are found wherever
   // they are.
@@ -2411,6 +2836,142 @@ test("long notes are folded down to what matters, part by part", async (t) => {
   t.assert.deepStrictEqual(folded(), []);
   t.assert.deepStrictEqual(hidden(), []);
   key(".sri-find-input", "Escape");
+});
+
+test("in the notes Enter starts a point and Backspace takes one away", async (t) => {
+  const given = [
+    "# Features of tree tensor networks",
+    "",
+    "## Decisions",
+    "",
+    "- First point.",
+    "- Second **point**.",
+    "",
+    "Closing line.",
+  ];
+  meetingNotes.summary = given.join("\n");
+  await click('.sri-nav-item[data-go="meetings"]');
+  await click('[data-act="meeting-filter"][data-id="all"]');
+  await click(
+    $$('.sri-rows [data-act="show-meeting"]').find((row) =>
+      row.textContent.includes("Features of tree tensor networks"),
+    ),
+  );
+  await click('[data-act="meeting-tab"][data-id="notes"]');
+  const lines = () =>
+    $$("[data-summary] > .sri-md-line").map((line) => line.textContent);
+  const line = (words) =>
+    $$("[data-summary] > .sri-md-line").find(
+      (one) => one.textContent === words,
+    );
+  const caret = (node, offset) => {
+    document.getSelection().collapse(node, offset);
+  };
+
+  const press = (name) => {
+    const event = new dom.window.KeyboardEvent("keydown", {
+      key: name,
+      bubbles: true,
+      cancelable: true,
+    });
+    $("[data-summary]").dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+
+  const where = () => {
+    const {anchorNode, anchorOffset} = document.getSelection();
+    return [
+      (anchorNode.nodeType === 3
+        ? anchorNode.parentElement
+        : anchorNode
+      ).closest(".sri-md-line").textContent,
+      anchorOffset,
+    ];
+  };
+
+  t.assert.deepStrictEqual(lines(), [
+    "",
+    "",
+    "- First point.",
+    "- Second point.",
+    "",
+    "Closing line.",
+  ]);
+
+  // Enter at the end of a point starts a point under it, with the caret
+  // after its mark.
+  const first = line("- First point.");
+  caret(first.firstChild, first.textContent.length);
+  t.assert.strictEqual(press("Enter"), true);
+  t.assert.deepStrictEqual(lines().slice(2, 5), [
+    "- First point.",
+    "- ",
+    "- Second point.",
+  ]);
+  t.assert.deepStrictEqual(where(), ["- ", 2]);
+  t.assert.strictEqual(line("- ").classList.contains("sri-md-bullet"), true);
+  // What is typed into it is a point of the notes like any other.
+  typeInto(line("- "), "- Added point.");
+  await leaveNotes();
+  t.assert.strictEqual(
+    saves().at(-1)[3],
+    [...given.slice(0, 5), "- Added point.", ...given.slice(5)].join("\n"),
+  );
+
+  // Enter within a point cuts it in two; bold words stay bold.
+  await click('[data-act="meeting-tab"][data-id="notes"]');
+  const second = line("- Second point.");
+  caret(second.firstChild, "- Second ".length);
+  t.assert.strictEqual(press("Enter"), true);
+  t.assert.deepStrictEqual(lines().slice(4, 6), ["- Second ", "- point."]);
+  t.assert.strictEqual(
+    line("- point.").querySelector("strong").textContent,
+    "point",
+  );
+
+  // Enter in a point without words ends the list: the point becomes an
+  // empty line. Backspace in a point without words takes it away, and the
+  // caret goes to the end of the line before.
+  const last = line("- point.");
+  caret(last.lastChild, last.lastChild.textContent.length);
+  press("Enter");
+  t.assert.deepStrictEqual(where(), ["- ", 2]);
+  const count = lines().length;
+  t.assert.strictEqual(press("Enter"), true);
+  t.assert.strictEqual(lines().length, count);
+  t.assert.deepStrictEqual(where(), ["", 0]);
+  caret(last.lastChild, last.lastChild.textContent.length);
+  press("Enter");
+  t.assert.strictEqual(lines().length, count + 1);
+  t.assert.strictEqual(press("Backspace"), true);
+  t.assert.strictEqual(lines().length, count);
+  t.assert.strictEqual(where()[0], "- point.");
+
+  // Backspace at the start of a line joins it to the line before; an
+  // empty line before it simply goes.
+  const closing = line("Closing line.");
+  const empties = () => lines().filter((words) => words === "").length;
+  const before = empties();
+  caret(closing.firstChild, 0);
+  t.assert.strictEqual(press("Backspace"), true);
+  t.assert.strictEqual(empties(), before - 1);
+  // Within a line Backspace is left to do what it always does.
+  caret(closing.firstChild, 3);
+  t.assert.strictEqual(press("Backspace"), false);
+  // And a heading stays a line of its own. Enter at its start puts an
+  // empty line above it and leaves it whole, with the mark that folds.
+  const heading = $$("[data-summary] > .sri-md-heading")[1];
+  caret(heading.lastChild, 0);
+  t.assert.strictEqual(press("Backspace"), true);
+  t.assert.strictEqual(heading.isConnected, true);
+  const above = heading.previousElementSibling;
+  t.assert.strictEqual(press("Enter"), true);
+  t.assert.notStrictEqual(heading.previousElementSibling, above);
+  t.assert.strictEqual(heading.previousElementSibling.textContent, "");
+  t.assert.strictEqual(heading.textContent, "Decisions");
+  t.assert.notStrictEqual(heading.querySelector("[data-fold]"), null);
+  await leaveNotes();
+  t.assert.match(saves().at(-1)[3], /- Second \n- \*\*point\*\*\.\n/v);
 });
 
 test("Zulip comes back as it was", async (t) => {

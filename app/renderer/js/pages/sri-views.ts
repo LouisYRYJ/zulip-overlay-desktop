@@ -10,6 +10,7 @@ import {
   type SriEvent,
   type SriLibrary,
   type SriMeeting,
+  type SriMeetingHit,
   type SriMeetingNotes,
   type SriMeetingTranscript,
   type SriMeetings,
@@ -18,6 +19,7 @@ import {
   artifactsOf,
   daysBetween,
   eventWhen,
+  meetingsSetUp,
   splitAtLinks,
   sprintStatus,
   sriDestinations,
@@ -49,9 +51,14 @@ export type View = {
   // being typed.
   editingText: boolean;
   waiting: number | undefined; // Meetings not finished with, once counted
+  // Whether new meetings arrive without anything more to set up, once known.
+  meetingsSetUp: boolean | undefined;
   // The meetings on this computer; undefined while they are being read.
   meetings: SriMeetings | undefined;
   meetingFilter: "waiting" | "all"; // Which meetings the panel lists
+  meetingQuery: string; // What the meetings are searched for; "" if nothing
+  // The meetings found for it; undefined until they are.
+  meetingHits: SriMeetingHit[] | undefined;
   meetingId: string | undefined; // The meeting whose page is open
   // Which side of it is shown: the notes in brief, the notes in full to
   // read and type into, or what was said.
@@ -266,9 +273,25 @@ function homePanel(view: View): Html {
         <h2 class="sri-heading">Waiting for you</h2>
       </div>
       ${
-        waiting.length === 0
+        waiting.length === 0 && view.meetingsSetUp !== false
           ? html`<p class="sri-empty">Nothing is waiting for you.</p>`
           : html`<ul class="sri-rows">
+              ${
+                view.meetingsSetUp === false
+                  ? html`<li class="sri-row">
+                      <button
+                        class="sri-row-main sri-row-line"
+                        data-go="meetings"
+                      >
+                        <span class="sri-todo-count"></span>
+                        <span class="sri-row-title"
+                          >Set up meetings, so that your Google Meet meetings
+                          arrive here with notes</span
+                        >
+                      </button>
+                    </li>`
+                  : none
+              }
               ${join(
                 waiting.map(
                   (item) =>
@@ -1584,6 +1607,132 @@ function meetingsSetup(inbox: SriMeetings | undefined): Html {
     </div>`;
 }
 
+type Inbox = Extract<SriMeetings, {state: "ready"}>;
+
+// One step of setting meetings up: done, or what to do and the buttons that
+// do it.
+function setupStep(
+  done: boolean,
+  title: string,
+  doneText: string,
+  todo: Html,
+): Html {
+  return html`<li class="sri-setup-step" data-done="${done}">
+    <span class="sri-setup-mark" aria-hidden="true">${done ? "✓" : ""}</span>
+    <div class="sri-setup-text">
+      <h3 class="sri-setup-title">
+        ${title}${done ? html`<span class="sri-setup-done"> · ${doneText}</span>` : none}
+      </h3>
+      ${done ? none : todo}
+    </div>
+  </li>`;
+}
+
+// What meetings need before they arrive by themselves: the Google client
+// description, the person's Google account, and Codex. Shown until all of
+// it is in place.
+function meetingsSteps(view: View, inbox: Inbox): Html {
+  const busy = view.meetingBusy;
+  const {setup, connected} = inbox;
+  const disabled = busy === "" ? "" : "disabled";
+  return html`<section class="sri-section sri-setup">
+    <div class="sri-section-head">
+      <h2 class="sri-heading">Set up meetings</h2>
+    </div>
+    <p class="sri-setup-lede">
+      Meetings arrive here by themselves once these steps are done. A few
+      minutes after a Google Meet meeting with a transcript ends, the app
+      fetches the transcript, Codex writes notes from it, and you look them over
+      here. Everything stays on this computer until you save a version somewhere
+      else.
+    </p>
+    ${inbox.problem === "" ? none : html`<p class="sri-problem">${inbox.problem}</p>`}
+    <ol class="sri-setup-steps">
+      ${setupStep(
+        setup.client !== "missing" || connected,
+        "Google client description",
+        {
+          own: "chosen",
+          "built-in": "built into this app",
+          missing: "kept with the sign-in",
+        }[setup.client],
+        html`<p class="sri-setup-what">
+            The app signs in to Google with a client description, a file named
+            google-client.json. Ask a colleague who has meetings set up for
+            theirs (it is in ~/.config/sri on their computer), or make one as
+            “Setting up meetings” in development.md says. Then choose it here.
+          </p>
+          <div class="sri-setup-actions">
+            <button
+              class="sri-button sri-primary"
+              data-act="meetings"
+              data-id="client"
+              ${disabled}
+            >
+              ${busy === "client" ? "Choosing…" : "Choose the file…"}
+            </button>
+          </div>`,
+      )}
+      ${setupStep(
+        connected,
+        "Your Google account",
+        "connected",
+        html`<p class="sri-setup-what">
+            Google opens in your browser to sign in. The app may then read your
+            Meet transcripts, and make files in your Drive only when you save
+            notes there.
+          </p>
+          <div class="sri-setup-actions">
+            <button
+              class="sri-button ${setup.client === "missing" ? "" : "sri-primary"}"
+              data-act="meetings"
+              data-id="connect"
+              ${busy === "" && setup.client !== "missing" ? "" : "disabled"}
+            >
+              ${
+                busy === "connect"
+                  ? "Waiting for the sign-in in your browser…"
+                  : "Connect Google…"
+              }
+            </button>
+          </div>`,
+      )}
+      ${setupStep(
+        setup.codex === "ready",
+        "Codex, which writes the notes",
+        "installed and signed in",
+        html`<p class="sri-setup-what">
+            ${
+              setup.codex === "signed-out"
+                ? html`Codex is installed but not signed in. Run
+                    <code>codex login</code> in a terminal, then check again.`
+                : html`Install Codex, for example with
+                    <code>npm install -g @openai/codex</code> in a terminal,
+                    then sign in with <code>codex login</code>.`
+            }
+          </p>
+          <div class="sri-setup-actions">
+            <button
+              class="sri-button"
+              data-act="meetings"
+              data-id="codex"
+              ${disabled}
+            >
+              ${busy === "codex" ? "Checking…" : "Check again"}
+            </button>
+            <button class="sri-link" data-act="meetings" data-id="codex-page">
+              Codex's page
+            </button>
+          </div>`,
+      )}
+    </ol>
+    <p class="sri-setup-lede">
+      Meet makes a transcript only when someone in the meeting turns transcripts
+      on. Meetings that ended before Google was connected are not fetched.
+    </p>
+  </section>`;
+}
+
 // Whether new meetings arrive: Google connected or not, and what went
 // wrong the last time it was asked.
 function googleLine(view: View, connected: boolean, problem: string): Html {
@@ -1630,12 +1779,148 @@ function googleLine(view: View, connected: boolean, problem: string): Html {
   `;
 }
 
+// A line with the words searched for marked in it.
+function marked(line: string, query: string): Html {
+  const lower = line.toLowerCase();
+  const words = [
+    ...new Set(
+      query
+        .toLowerCase()
+        .split(/\s+/v)
+        .filter((word) => word !== ""),
+    ),
+  ];
+  if (lower.length !== line.length || words.length === 0) {
+    return html`${line}`;
+  }
+
+  const pieces: Html[] = [];
+  let at = 0;
+  while (at < line.length) {
+    let next = -1;
+    let length = 0;
+    for (const word of words) {
+      const found = lower.indexOf(word, at);
+      if (
+        found !== -1 &&
+        (next === -1 ||
+          found < next ||
+          (found === next && word.length > length))
+      ) {
+        next = found;
+        length = word.length;
+      }
+    }
+
+    if (next === -1) {
+      pieces.push(html`${line.slice(at)}`);
+      break;
+    }
+
+    pieces.push(
+      html`${line.slice(at, next)}<mark class="sri-hit-mark"
+          >${line.slice(next, next + length)}</mark
+        >`,
+    );
+    at = next + length;
+  }
+
+  return join(pieces);
+}
+
+// Where a meeting's words were found, shortly: "Notes 3 · Transcript 12".
+function foundIn(counts: SriMeetingHit["counts"]): string {
+  const sides: Array<[string, number]> = [
+    ["Brief", counts.brief],
+    ["Notes", counts.notes],
+    ["Transcript", counts.transcript],
+  ];
+  return sides
+    .filter(([, count]) => count > 0)
+    .map(([side, count]) => `${side} ${count}`)
+    .join(" · ");
+}
+
+// A meeting in the list; one found by a search with where its words are.
+function meetingRow(meeting: SriMeeting, hit?: SriMeetingHit): Html {
+  return html`<li class="sri-row">
+    <button
+      class="sri-row-main"
+      data-act="show-meeting"
+      data-id="${meeting.id}"
+    >
+      <span class="sri-row-title">${meeting.title}</span>
+      <span class="sri-entry-meta">
+        <span class="sri-row-meta">${meetingMeta(meeting)}</span>
+        ${kindChip(meeting)}
+        ${
+          hit === undefined
+            ? none
+            : html`<span class="sri-row-meta sri-hit-where"
+                >${foundIn(hit.counts)}</span
+              >`
+        }
+      </span>
+      ${
+        hit === undefined || hit.line === ""
+          ? none
+          : html`<span class="sri-hit">${marked(hit.line, hit.find)}</span>`
+      }
+    </button>
+    ${
+      meeting.research.value === null && meeting.status !== "preparing"
+        ? html`<span class="sri-row-actions">
+            <span class="sri-row-meta">Research?</span>
+            <button
+              class="sri-link"
+              data-act="meeting-research"
+              data-id="${meeting.id}"
+            >
+              Yes
+            </button>
+            <button
+              class="sri-link"
+              data-act="meeting-private"
+              data-id="${meeting.id}"
+            >
+              No
+            </button>
+          </span>`
+        : none
+    }
+  </li>`;
+}
+
+// The meetings found by a search, or why there are none yet.
+function meetingHits(view: View, meetings: SriMeeting[], query: string): Html {
+  const hits = view.meetingHits;
+  if (hits === undefined) {
+    return html`<p class="sri-empty">Searching…</p>`;
+  }
+
+  const rows = hits.flatMap((hit) => {
+    const meeting = meetings.find((one) => one.id === hit.id);
+    return meeting === undefined ? [] : [meetingRow(meeting, hit)];
+  });
+  return rows.length === 0
+    ? html`<p class="sri-empty">No meeting mentions “${query}”.</p>`
+    : html`<p class="sri-row-meta sri-hits-count">
+          ${rows.length === 1 ? "1 meeting mentions" : `${rows.length} meetings mention`}
+          “${query}”
+        </p>
+        <ul class="sri-rows">
+          ${join(rows)}
+        </ul>`;
+}
+
 function meetingsPanel(view: View): Html {
   const inbox = view.meetings;
   if (inbox?.state !== "ready") {
     return meetingsSetup(inbox);
   }
 
+  const ready = meetingsSetUp(inbox.connected, inbox.setup);
+  const query = view.meetingQuery.trim();
   const waiting = inbox.meetings.filter((meeting) => isWaiting(meeting));
   const shown = view.meetingFilter === "waiting" ? waiting : inbox.meetings;
   const segment = (name: View["meetingFilter"], label: string, count: number) =>
@@ -1643,7 +1928,7 @@ function meetingsPanel(view: View): Html {
       class="sri-segment"
       data-act="meeting-filter"
       data-id="${name}"
-      aria-pressed="${view.meetingFilter === name}"
+      aria-pressed="${query === "" && view.meetingFilter === name}"
     >
       ${label} <span class="sri-segment-count">${count}</span>
     </button>`;
@@ -1657,67 +1942,45 @@ function meetingsPanel(view: View): Html {
         </p>
       </div>
       <div class="sri-head-actions">
+        <input
+          class="sri-input sri-meeting-search"
+          type="search"
+          data-search
+          placeholder="Search meetings"
+          aria-label="Search meetings"
+          title="Finds the meetings that mention every word: in the title, among who was there, in the brief, the notes or the transcript"
+          autocomplete="off"
+          spellcheck="false"
+        />
         <div class="sri-segments" role="group" aria-label="Show meetings">
           ${segment("waiting", "To do", waiting.length)}
           ${segment("all", "All", inbox.meetings.length)}
         </div>
       </div>
     </div>
+    ${ready ? none : meetingsSteps(view, inbox)}
     ${
-      shown.length === 0
-        ? html`<p class="sri-empty">
-            ${
-              inbox.meetings.length === 0
-                ? "No meetings yet. They arrive once Google Meet has made a transcript of one, and stay on this computer."
-                : "Nothing left to do. Every meeting is saved, done or skipped."
-            }
-          </p>`
-        : html`<ul class="sri-rows">
-            ${join(
-              shown.map(
-                (meeting) =>
-                  html`<li class="sri-row">
-                    <button
-                      class="sri-row-main"
-                      data-act="show-meeting"
-                      data-id="${meeting.id}"
-                    >
-                      <span class="sri-row-title">${meeting.title}</span>
-                      <span class="sri-entry-meta">
-                        <span class="sri-row-meta"
-                          >${meetingMeta(meeting)}</span
-                        >
-                        ${kindChip(meeting)}
-                      </span>
-                    </button>
-                    ${
-                      meeting.research.value === null &&
-                      meeting.status !== "preparing"
-                        ? html`<span class="sri-row-actions">
-                            <span class="sri-row-meta">Research?</span>
-                            <button
-                              class="sri-link"
-                              data-act="meeting-research"
-                              data-id="${meeting.id}"
-                            >
-                              Yes
-                            </button>
-                            <button
-                              class="sri-link"
-                              data-act="meeting-private"
-                              data-id="${meeting.id}"
-                            >
-                              No
-                            </button>
-                          </span>`
-                        : none
-                    }
-                  </li>`,
-              ),
-            )}
-          </ul>`
+      query === ""
+        ? shown.length === 0
+          ? !ready && inbox.meetings.length === 0
+            ? none
+            : html`<p class="sri-empty">
+                ${
+                  inbox.meetings.length === 0
+                    ? "No meetings yet. A meeting arrives here a few minutes after it ends, if Google Meet made a transcript of it, and stays on this computer."
+                    : "Nothing left to do. Every meeting is saved, done or skipped."
+                }
+              </p>`
+          : html`<ul class="sri-rows">
+              ${join(shown.map((meeting) => meetingRow(meeting)))}
+            </ul>`
+        : meetingHits(view, inbox.meetings, query)
     }
-    ${googleLine(view, inbox.connected, inbox.problem)}
+    ${
+      ready || inbox.connected
+        ? googleLine(view, inbox.connected, ready ? inbox.problem : "")
+        : none
+    }
   `;
 }
 
@@ -2177,39 +2440,76 @@ function writtenBrief(notes: SriMeetingNotes, brief: SriBrief): Html {
       role="textbox"
       >${words}</span
     >`;
+  // A point: its pieces, the mark that shows the point of the notes it was
+  // taken from, and the mark that takes it away.
   const line = (from: number, cells: Html, full: string): Html =>
     html`<li class="sri-brief-point" data-from="${from}">
       ${cells}${
         full === ""
           ? none
           : html`<button
-                class="sri-brief-more"
-                data-more
-                title="The point of the notes this is taken from"
-                aria-label="Show the point of the notes this is taken from"
-              >
-                ⋯</button
-              ><span class="sri-brief-full">${full}</span>`
-      }
+              class="sri-brief-more"
+              data-more
+              title="The point of the notes this is taken from"
+              aria-label="Show the point of the notes this is taken from"
+            >
+              ⋯
+            </button>`
+      }<button
+        class="sri-brief-drop"
+        data-drop
+        title="Remove this point"
+        aria-label="Remove this point"
+      >
+        ×</button
+      >${full === "" ? none : html`<span class="sri-brief-full">${full}</span>`}
     </li>`;
+  // The pieces of a point of each kind.
+  const stated = (text: string): Html => typed("what", "text", text);
+  const owed = (owner: string, task: string, due: string): Html =>
+    html`${typed("who", "owner", owner)}${typed("what", "task", task)}${typed(
+      "when",
+      "due",
+      due,
+    )}`;
+  const talked = (topic: string, gist: string): Html =>
+    html`${typed("topic", "topic", topic)}${typed("what", "gist", gist)}`;
   // A part whose points stand alone on their lines has them numbered.
+  const numbered = new Set(["decisions", "questions"]);
+  // Every part is on the page: one without points is not shown until a
+  // point is added to it. With each comes a point without words, which
+  // new points are made of. "Add" at the end of the heading adds one.
   const part = (
     name: string,
     title: string,
     lines: Html[],
-    numbered = false,
+    blank: Html,
   ): Html =>
-    lines.length === 0
-      ? none
-      : html`<section class="sri-brief-part" data-part="${name}">
-          <h3 class="sri-brief-heading">
-            ${title}
-            <span class="sri-brief-count">${lines.length}</span>
-          </h3>
-          <ul class="sri-brief-points${numbered ? " sri-brief-numbered" : ""}">
-            ${join(lines)}
-          </ul>
-        </section>`;
+    html`<section
+      class="sri-brief-part${lines.length === 0 ? " sri-brief-none" : ""}"
+      data-part="${name}"
+    >
+      <h3 class="sri-brief-heading">
+        ${title}
+        <span class="sri-brief-count">${lines.length}</span>
+        <button class="sri-brief-add" data-add title="Add a point here">
+          Add
+        </button>
+      </h3>
+      <ul
+        class="sri-brief-points${numbered.has(name) ? " sri-brief-numbered" : ""}"
+      >
+        ${join(lines)}
+      </ul>
+      <template>${line(0, blank, "")}</template>
+    </section>`;
+  // The parts that have no point yet are named under the brief.
+  const missing = [
+    {name: "decisions", label: "Decision", points: brief.decisions},
+    {name: "actions", label: "Action item", points: brief.actions},
+    {name: "questions", label: "Open question", points: brief.questions},
+    {name: "discussion", label: "Discussion point", points: brief.discussion},
+  ].filter((one) => one.points.length === 0);
   return html`<div class="sri-brief sri-brief-terse" data-brief="${notes.id}">
     <span
       class="sri-brief-gist"
@@ -2224,13 +2524,9 @@ function writtenBrief(notes: SriMeetingNotes, brief: SriBrief): Html {
       "decisions",
       "Decisions",
       brief.decisions.map((one) =>
-        line(
-          one.from,
-          typed("what", "text", one.text),
-          whole(/^decisions\b/iv, one.from),
-        ),
+        line(one.from, stated(one.text), whole(/^decisions\b/iv, one.from)),
       ),
-      true,
+      stated(""),
     )}
     ${part(
       "actions",
@@ -2238,14 +2534,11 @@ function writtenBrief(notes: SriMeetingNotes, brief: SriBrief): Html {
       brief.actions.map((one) =>
         line(
           one.from,
-          html`${typed("who", "owner", one.owner)}${typed(
-            "what",
-            "task",
-            one.task,
-          )}${typed("when", "due", one.due)}`,
+          owed(one.owner, one.task, one.due),
           whole(/^action items\b/iv, one.from),
         ),
       ),
+      owed("", "", ""),
     )}
     ${part(
       "questions",
@@ -2253,11 +2546,11 @@ function writtenBrief(notes: SriMeetingNotes, brief: SriBrief): Html {
       brief.questions.map((one) =>
         line(
           one.from,
-          typed("what", "text", one.text),
+          stated(one.text),
           whole(/^open questions\b/iv, one.from),
         ),
       ),
-      true,
+      stated(""),
     )}
     ${part(
       "discussion",
@@ -2265,15 +2558,27 @@ function writtenBrief(notes: SriMeetingNotes, brief: SriBrief): Html {
       brief.discussion.map((one) =>
         line(
           one.from,
-          html`${typed("topic", "topic", one.topic)}${typed(
-            "what",
-            "gist",
-            one.gist,
-          )}`,
+          talked(one.topic, one.gist),
           whole(/^discussion\b/iv, one.from),
         ),
       ),
+      talked("", ""),
     )}
+    ${
+      missing.length === 0
+        ? none
+        : html`<p class="sri-brief-adds">
+            Add
+            ${join(
+              missing.map(
+                (one) =>
+                  html`<button class="sri-brief-add" data-add="${one.name}">
+                    ${one.label}
+                  </button>`,
+              ),
+            )}
+          </p>`
+    }
   </div>`;
 }
 
@@ -2325,7 +2630,7 @@ export function readBrief(shown: Element): SriBrief {
         gist: piece(row, "gist"),
         from: from(row),
       }))
-      .filter((one) => one.topic !== ""),
+      .filter((one) => one.topic !== "" || one.gist !== ""),
   };
 }
 
@@ -2464,7 +2769,7 @@ function notesBody(view: View, meeting: SriMeeting): Html {
       class="sri-summary-view"
       data-summary="${notes.id}"
       contenteditable="${
-        view.meetingBusy === "shorten" || view.meetingBusy === "longer"
+        ["shorten", "rewrite", "longer"].includes(view.meetingBusy)
           ? "false"
           : "plaintext-only"
       }"
@@ -2606,6 +2911,17 @@ function transcriptBlock(view: View): Html {
         }</span
       >
       <span class="sri-transcript-tools">
+        ${
+          transcript.original === ""
+            ? none
+            : html`<button
+                class="sri-link"
+                data-act="meeting-download"
+                title="Save this transcript, as it is shown, to a file on this computer"
+              >
+                Download
+              </button>`
+        }
         ${
           shared && notes?.locked === false
             ? html`<button
@@ -2768,29 +3084,62 @@ function shortening(view: View): Html {
   }
 
   const busy = view.meetingBusy;
-  if (busy === "shorten") {
+  if (busy === "shorten" || busy === "rewrite") {
     return html`<span class="sri-row-meta sri-shortening"
-      >Shortening the notes, which takes a minute or two…</span
+      >${
+        busy === "rewrite"
+          ? "Writing the notes again from the transcript, which takes a few minutes…"
+          : "Shortening the notes, which takes a minute or two…"
+      }</span
     >`;
   }
 
-  return notes.longer
-    ? html`<button
-        class="sri-link"
-        data-act="meeting-longer"
-        title="Put back the notes as they were before they were shortened"
-        ${busy === "" ? "" : "disabled"}
-      >
-        Put the longer notes back
-      </button>`
-    : html`<button
-        class="sri-link"
-        data-act="meeting-shorten"
-        title="Have the model write these notes again so that they can be read in a minute. It is given the notes only, never the transcript. The notes as they are now are kept, and can be put back."
-        ${busy === "" ? "" : "disabled"}
-      >
-        Shorten
-      </button>`;
+  // The model can write the notes again from the transcript, or shorter
+  // from the notes; the notes from before it first did either are kept.
+  const off = busy === "" ? "" : "disabled";
+  // Download saves the side that is open.
+  const brief = view.meetingTab === "brief";
+  return html`<span class="sri-notes-tools">
+    ${
+      brief && notes.brief === null
+        ? none
+        : html`<button
+            class="sri-link"
+            data-act="meeting-download"
+            title="Save ${brief ? "this brief" : "these notes"}, as they stand, to a file on this computer"
+          >
+            Download
+          </button>`
+    }
+    ${
+      notes.longer
+        ? html`<button
+            class="sri-link"
+            data-act="meeting-longer"
+            title="Put back the notes as they were before the model wrote them again"
+            ${off}
+          >
+            Put the earlier notes back
+          </button>`
+        : none
+    }
+    <button
+      class="sri-link"
+      data-act="meeting-rewrite"
+      title="Have the model write these notes again from the transcript (for a research meeting, the transcript as censored). The notes as they are now are kept, and can be put back."
+      ${off}
+    >
+      Write again
+    </button>
+    <button
+      class="sri-link"
+      data-act="meeting-shorten"
+      title="Have the model write these notes again so that they can be read in a minute. It is given the notes only, never the transcript. The notes as they are now are kept, and can be put back."
+      ${off}
+    >
+      Shorten
+    </button>
+  </span>`;
 }
 
 // What choosing either kind of meeting means, said when pointed at.

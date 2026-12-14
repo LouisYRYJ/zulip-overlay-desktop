@@ -31,9 +31,11 @@ import {z} from "zod";
 import {
   type SriBrief,
   type SriMeeting,
+  type SriMeetingDownload,
+  type SriMeetingHit,
   type SriMeetingNotes,
   type SriMeetingTranscript,
-  type SriMeetings,
+  type SriMeetingsRead,
   sriBriefSchema,
 } from "../common/sri.ts";
 
@@ -44,6 +46,7 @@ import {
   briefWay,
   censoredDraft,
   inTurn,
+  notesAgain,
   privateNotes,
   researchProposal,
   shorterNotes,
@@ -52,7 +55,12 @@ import {
 import {
   type Flag,
   MeetingError,
+  briefMarkdown,
+  briefText,
+  folded,
+  lineAt,
   localNote,
+  occurrences,
   pretty,
   privateWrite,
   proposedWrapper,
@@ -60,6 +68,7 @@ import {
   redact,
   renderTranscript,
   reviewedSummary,
+  searchWords,
   sha,
   slug,
   turnLine,
@@ -1187,7 +1196,7 @@ export class Meetings {
       });
   }
 
-  open(): SriMeetings {
+  open(): SriMeetingsRead {
     try {
       return {
         state: "ready",
@@ -1285,6 +1294,111 @@ export class Meetings {
     return this.shown(snapshot);
   }
 
+  // A side of a meeting's page as it stands, for a file: the brief as a
+  // document of its own, the notes, or the transcript as said or shared.
+  download(id: string, what: SriMeetingDownload): string {
+    const snapshot = this.snapshot(id);
+    const transcript = this.transcript(id);
+    const {brief} = this.briefOf(snapshot);
+    const written =
+      what === "brief"
+        ? brief === null
+          ? ""
+          : briefMarkdown(snapshot, brief)
+        : what === "notes"
+          ? snapshot.summary
+          : what === "transcript"
+            ? transcript.original
+            : (transcript.shared ?? "");
+    if (written.trim() === "") {
+      throw new MeetingError(
+        {
+          brief: "This meeting has no brief yet.",
+          notes: "This meeting has no notes yet.",
+          transcript: "The transcript of this meeting is not on this computer.",
+          "transcript-shared": "This meeting has no shared transcript.",
+        }[what],
+      );
+    }
+
+    return `${written.trimEnd()}\n`;
+  }
+
+  // The meetings that hold every one of the words somewhere: in the
+  // title, among who was there, in the brief, the notes or the transcript
+  // as said. Newest first, each with the side of its page to open (the
+  // notes before the transcript before the brief, and the words together
+  // before the words apart), what to find there, a line they are in, and
+  // how often they occur on each side. Nothing is written.
+  search(query: string): SriMeetingHit[] {
+    const words = searchWords(query);
+    if (words.length === 0) {
+      return [];
+    }
+
+    const phrase = words.join(" ");
+    const order = ["notes", "transcript", "brief"] as const;
+    const hits: SriMeetingHit[] = [];
+    for (const meeting of this.list()) {
+      let sides: Record<(typeof order)[number], string>;
+      try {
+        const snapshot = this.snapshot(meeting.id);
+        const {brief} = this.briefOf(snapshot);
+        sides = {
+          notes: snapshot.summary,
+          transcript: this.read(snapshot.folder, "transcript.md"),
+          brief: brief === null ? "" : briefText(brief),
+        };
+      } catch {
+        continue; // A meeting that cannot be read is not searched
+      }
+
+      const lower = {
+        notes: folded(sides.notes),
+        transcript: folded(sides.transcript),
+        brief: folded(sides.brief),
+      };
+      const everything = [
+        folded(meeting.title),
+        folded(meeting.participants.join("\n")),
+        lower.notes,
+        lower.transcript,
+        lower.brief,
+      ].join("\n");
+      if (words.some((word) => !everything.includes(word))) {
+        continue;
+      }
+
+      const count = (side: (typeof order)[number]): number =>
+        words.reduce((sum, word) => sum + occurrences(lower[side], word), 0);
+      const counts = {
+        brief: count("brief"),
+        notes: count("notes"),
+        transcript: count("transcript"),
+      };
+      const side =
+        order.find((one) => lower[one].includes(phrase)) ??
+        order.find((one) => counts[one] > 0);
+      const find =
+        side === undefined || lower[side].includes(phrase)
+          ? phrase
+          : (words.find((word) => lower[side].includes(word)) ?? phrase);
+      const at = side === undefined ? -1 : lower[side].indexOf(find);
+      hits.push({
+        id: meeting.id,
+        side: side ?? "brief",
+        find,
+        line:
+          side === undefined || at === -1
+            ? ""
+            : lineAt(sides[side], at, find.length),
+        counts,
+      });
+    }
+
+    return hits;
+  }
+
   // The transcript as said, and for a research meeting as it is shared.
   transcript(id: string): SriMeetingTranscript {
     const snapshot = this.snapshot(id);
@@ -1377,13 +1491,52 @@ export class Meetings {
     });
   }
 
-  // Puts back the notes as they were before they were shortened.
+  // Has the model write the notes shown under `digest` again, from what
+  // they were written from: the transcript, or for a research meeting the
+  // transcript as it is censored. Like shortening, that is an edit, and
+  // the notes as they were before the model first changed them are kept,
+  // to be put back with `longer`.
+  async rewrite(id: string, digest: string): Promise<SriMeetingNotes> {
+    const {summary, source, kind} = await this.exclusive(() => {
+      const snapshot = this.current(id, digest);
+      const raw = this.read(snapshot.folder, "transcript.md");
+      if (snapshot.summary === "") {
+        throw new MeetingError("This meeting has no notes to write again yet.");
+      }
+
+      if (raw === "") {
+        throw new MeetingError(
+          "The transcript of this meeting is not on this computer.",
+        );
+      }
+
+      return snapshot.source === "private"
+        ? {summary: snapshot.summary, source: raw, kind: "notes" as const}
+        : {
+            summary: snapshot.summary,
+            source: redact(raw, snapshot.flags).text,
+            kind: "summary" as const,
+          };
+    });
+    // The model takes minutes; nothing else waits for it.
+    const again = await notesAgain(summary, source, kind, this.options.model);
+    return this.exclusive(() => {
+      const snapshot = this.current(id, digest);
+      if (!this.has(snapshot.folder, "summary.longer.md")) {
+        this.write(snapshot.folder, "summary.longer.md", summary);
+      }
+
+      return this.saveNotesNow(snapshot, again);
+    });
+  }
+
+  // Puts back the notes as they were before the model first changed them.
   async longer(id: string, digest: string): Promise<SriMeetingNotes> {
     return this.exclusive(() => {
       const snapshot = this.current(id, digest);
       const before = this.read(snapshot.folder, "summary.longer.md");
       if (before === "") {
-        throw new MeetingError("No longer notes are kept for this meeting.");
+        throw new MeetingError("No earlier notes are kept for this meeting.");
       }
 
       const notes = this.saveNotesNow(snapshot, before);

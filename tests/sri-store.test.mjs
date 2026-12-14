@@ -507,15 +507,34 @@ test("a question made from a Zulip message keeps who asked and where", async (t)
   );
 });
 
-test("a sprint and a first event are seeded once; events are added, changed, dismissed and deleted", async (t) => {
+test("a new library makes up no sprint or event; events are added, changed, dismissed and deleted", async (t) => {
   const {store} = await fixture(t);
-  const today = new Date(2026, 11, 7);
-  const seeded = store.seedSchedule(today);
-  t.assert.deepStrictEqual(seeded.schedule, {
+  // Nothing is made up for the bar to count down to.
+  const empty = store.seedSchedule();
+  t.assert.deepStrictEqual(empty.schedule, {
     event: null,
-    sprint: {label: "the sprint", start: "2026-12-02", end: "2026-12-30"},
+    sprint: null,
     dismissed: false,
   });
+  t.assert.deepStrictEqual(empty.events, []);
+  t.assert.strictEqual(sprintStatus(empty.schedule, "2026-12-07"), undefined);
+  t.assert.deepStrictEqual(store.seedSchedule(), empty);
+
+  // The person's own sprint and event.
+  store.act({
+    type: "save-sprint",
+    sprint: {label: "the sprint", start: "2026-12-02", end: "2026-12-30"},
+  });
+  store.act({
+    type: "save-event",
+    id: null,
+    label: "Group retreat",
+    date: "2026-12-17",
+    end: "2026-12-19",
+    place: "",
+    detail: "",
+  });
+  const seeded = store.read();
   const [retreat] = seeded.events;
   t.assert.deepStrictEqual(seeded.events, [
     {
@@ -538,7 +557,7 @@ test("a sprint and a first event are seeded once; events are added, changed, dis
   );
 
   // A later start of the app leaves everything where it is.
-  t.assert.deepStrictEqual(store.seedSchedule(new Date(2026, 11, 20)), seeded);
+  t.assert.deepStrictEqual(store.seedSchedule(), seeded);
   store.act({type: "dismiss-event", id: retreat.id});
   t.assert.strictEqual(store.read().events[0].dismissed, true);
 
@@ -599,7 +618,7 @@ test("a sprint and a first event are seeded once; events are added, changed, dis
 
   // A sprint that was cleared stays cleared, and no event comes back.
   store.act({type: "save-sprint", sprint: null});
-  const cleared = store.seedSchedule(today);
+  const cleared = store.seedSchedule();
   t.assert.deepStrictEqual(cleared.schedule, {
     event: null,
     sprint: null,
@@ -624,7 +643,7 @@ test("the one event of an older library becomes an event, dismissed if its notic
       },
     }),
   );
-  const moved = store.seedSchedule(new Date(2026, 11, 9));
+  const moved = store.seedSchedule();
   t.assert.deepStrictEqual(moved.schedule, {
     event: null,
     sprint: {label: "the sprint", start: "2026-12-02", end: "2027-01-01"},

@@ -2,8 +2,9 @@
 // Google, as far as meetings need it: signing in once, listing the Meet
 // transcripts the signed-in person can see, fetching one, and saving an
 // approved version as a Google Doc that only they can open. The sign-in is
-// kept in ~/.config/sri/meet-token.json, readable by this user only, in the
-// form it has always had there.
+// kept in ~/.config/sri/meet-token.json, readable by this user only. Signing
+// in needs a client description: the person's own, or one a release was
+// built with (see "Setting up meetings" in development.md).
 
 import {Buffer} from "node:buffer";
 import crypto from "node:crypto";
@@ -99,14 +100,40 @@ function speaker(participant: unknown): string {
   return "Unknown";
 }
 
+// The description of a Google client for a desktop app that a file holds,
+// or undefined if it holds none.
+function described(
+  file: string | undefined,
+): z.infer<typeof clientSchema>["installed"] | undefined {
+  if (file === undefined) {
+    return undefined;
+  }
+
+  try {
+    return clientSchema.parse(JSON.parse(fs.readFileSync(file, "utf8")))
+      .installed;
+  } catch {
+    return undefined;
+  }
+}
+
 export class Google {
   private readonly tokenFile: string;
   private readonly clientFile: string;
+  private readonly builtIn: string | undefined;
   private readonly endpoints: GoogleEndpoints;
 
-  constructor(home: string, endpoints: GoogleEndpoints = googleEndpoints) {
+  // `builtIn` is where a release keeps the client description it was built
+  // with, if it was built with one. The person's own description, in
+  // ~/.config/sri/google-client.json, comes first.
+  constructor(
+    home: string,
+    endpoints: GoogleEndpoints = googleEndpoints,
+    builtIn?: string,
+  ) {
     this.tokenFile = path.join(home, ".config", "sri", "meet-token.json");
     this.clientFile = path.join(home, ".config", "sri", "google-client.json");
+    this.builtIn = builtIn;
     this.endpoints = endpoints;
   }
 
@@ -319,6 +346,43 @@ export class Google {
     }
   }
 
+  // Which client description signing in would use: the person's own, the
+  // one built into the app, or none.
+  client(): "own" | "built-in" | "missing" {
+    if (described(this.clientFile) !== undefined) {
+      return "own";
+    }
+
+    return described(this.builtIn) === undefined ? "missing" : "built-in";
+  }
+
+  // Keeps the client description in a file the person chose as their own,
+  // if it is one, readable by this user only.
+  useClient(file: string): void {
+    let text;
+    try {
+      if (fs.statSync(file).size > 65_536) {
+        throw new Error("Too large.");
+      }
+
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      throw new MeetingError("That file could not be read.");
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+      clientSchema.parse(parsed);
+    } catch {
+      throw new MeetingError(
+        'That file is not a Google client description for a desktop app: it should hold "installed" with a client_id and a client_secret.',
+      );
+    }
+
+    privateWrite(this.clientFile, `${JSON.stringify(parsed, undefined, 2)}\n`);
+  }
+
   connected(): boolean {
     return this.stored() !== undefined;
   }
@@ -336,14 +400,10 @@ export class Google {
   // Signs in: Google's consent page opens in the browser and hands the
   // result to this computer alone. Resolves with the account's address.
   async connect(open: (url: string) => void | Promise<void>): Promise<string> {
-    let client;
-    try {
-      client = clientSchema.parse(
-        JSON.parse(fs.readFileSync(this.clientFile, "utf8")),
-      ).installed;
-    } catch {
+    const client = described(this.clientFile) ?? described(this.builtIn);
+    if (client === undefined) {
       throw new MeetingError(
-        `Signing in needs the Google client description in ${this.clientFile}.`,
+        "Signing in needs the Google client description (google-client.json). Choose it in the first step of setting up meetings.",
       );
     }
 
@@ -355,9 +415,10 @@ export class Google {
     });
     const address = server.address();
     const redirect = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}/`;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const code = new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => {
+        timer = setTimeout(() => {
           reject(new MeetingError("The Google sign-in was not completed."));
         }, 300_000);
         server.on("request", (request, response) => {
@@ -386,6 +447,8 @@ export class Google {
           }
         });
       });
+      // Not waited for if the page cannot be opened.
+      code.catch(() => undefined);
       const consent = new URL(this.endpoints.auth);
       consent.search = new URLSearchParams({
         response_type: "code",
@@ -431,6 +494,7 @@ export class Google {
       );
       return await this.account();
     } finally {
+      clearTimeout(timer);
       server.close();
       server.closeAllConnections();
     }
